@@ -72,7 +72,7 @@ def test_job_is_resumed_after_restart(database, monkeypatch):
         coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
         assert ledger.get("i1")["job_id"] == "job-1"
     dest.import_status.return_value = ImportObservation(ImportStatus.COMPLETE, 'label-1')
-    dest.list_activities.return_value = [CorosActivity("label-1", START, 1200)]
+    dest.list_activities.return_value = [CorosActivity("label-1", START, 1200, local_day=DAY)]
     with DeliveryLedger(database, "eu:1") as ledger:
         report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
         assert report["verified"] == 1
@@ -103,7 +103,7 @@ def test_existing_exact_fit_is_linked_without_registering(database, monkeypatch)
 
     monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
     intervals, dest = source()
-    dest.list_activities.return_value = [CorosActivity("label-1", START, 1200, 201)]
+    dest.list_activities.return_value = [CorosActivity("label-1", START, 1200, 201, DAY)]
     dest.fit_identity.return_value = FitIdentity.from_fit(b"fit")
     with DeliveryLedger(database, "eu:1") as ledger:
         report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
@@ -216,3 +216,95 @@ def test_registration_rate_limit_survives_restart_and_stops_other_uploads(databa
         assert summary["code"] == "coros_rate_limited"
     destination.check_session.assert_not_called()
     destination.submit_fit.assert_called_once()
+
+
+def test_completed_job_on_wrong_calendar_day_stays_unverified(database, monkeypatch):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+    from intervalssync.coros_origin import OriginDecision
+
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
+    intervals, destination = source()
+    with DeliveryLedger(database, "eu:1") as ledger:
+        coros_export.export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        destination.import_status.return_value = ImportObservation(ImportStatus.COMPLETE, "label-1")
+        destination.list_activities.return_value = [
+            CorosActivity("label-1", START, local_day=date(2026, 12, 8))
+        ]
+        summary = coros_export.export_coros_activities(
+            intervals, destination, ledger, oldest=DAY, newest=DAY,
+        )
+        assert summary["verified"] == 0
+        assert summary["code"] == "coros_calendar_day_mismatch"
+        assert ledger.get("i1")["state"] == "accepted"
+    destination.submit_fit.assert_called_once()
+
+
+def test_unverified_erg_mode_is_held_without_fetching_or_registering(database):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = source()
+    intervals.discover.return_value = [ACTIVITY | {"type": "VirtualRow"}]
+    with DeliveryLedger(database, "eu:1") as ledger:
+        result = coros_export.export_coros_activities(
+            intervals, destination, ledger, oldest=DAY, newest=DAY,
+        )
+        assert result["unsupported"] == 1
+        assert ledger.get("i1")["reason"] == "coros_sport_unverified"
+    intervals.original_fit.assert_not_called()
+    destination.submit_fit.assert_not_called()
+
+
+def test_pilot_dry_run_checks_import_status_access_without_writes(database):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = source()
+    destination.check_import_access.side_effect = CorosError("coros_import_status_invalid")
+    with DeliveryLedger(database, "eu:1") as ledger, pytest.raises(
+        CorosError, match="coros_import_status_invalid"
+    ):
+        coros_export.export_coros_activities(
+            intervals, destination, ledger, oldest=DAY, newest=DAY, dry_run=True, activity_id="i1",
+        )
+    destination.submit_fit.assert_not_called()
+
+
+def test_explicit_sport_pilot_can_select_previously_held_activity(database, monkeypatch):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+    from intervalssync.coros_origin import OriginDecision
+
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
+    intervals, destination = source()
+    intervals.discover.return_value = [ACTIVITY | {"type": "VirtualRow"}]
+    with DeliveryLedger(database, "eu:1") as ledger:
+        coros_export.export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        result = coros_export.export_coros_activities(
+            intervals, destination, ledger, oldest=DAY, newest=DAY,
+            activity_id="i1", try_unverified_sport=True,
+        )
+        assert result["uploaded"] == 1
+        assert ledger.get("i1")["state"] == "accepted"
+    destination.submit_fit.assert_called_once()
+
+
+def test_provider_filter_is_optional_and_limits_only_new_candidates(database, monkeypatch):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+    from intervalssync.coros_origin import OriginDecision
+
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
+    intervals, destination = source()
+    intervals.discover.return_value = [
+        ACTIVITY | {"id": "i1", "oauth_client_name": "A"},
+        ACTIVITY | {"id": "i2", "oauth_client_name": "B"},
+    ]
+    with DeliveryLedger(database, "eu:1") as ledger:
+        coros_export.export_coros_activities(
+            intervals, destination, ledger, oldest=DAY, newest=DAY, providers=("b",),
+        )
+        assert ledger.get("i1") is None
+        assert ledger.get("i2")["state"] == "accepted"
+    intervals.original_fit.assert_called_once_with("i2")

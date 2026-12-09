@@ -92,6 +92,7 @@ def export_coros(args):
         if (
             args.oldest > args.newest or (args.newest - args.oldest).days > 30
             or args.limit < 1 or (args.activity_id is not None and args.limit != 1)
+            or (args.try_unverified_sport and args.activity_id is None)
         ):
             raise CorosError("coros_export_range_invalid")
         key = os.getenv("INTERVALSSYNC_INTERVALS_API_KEY")
@@ -113,7 +114,8 @@ def export_coros(args):
             summary = export_coros_activities(
                 IntervalsActivities(http, key), client, ledger, oldest=args.oldest,
                 newest=args.newest, dry_run=args.dry_run, limit=args.limit,
-                types=tuple(args.type or ()), activity_id=args.activity_id,
+                types=tuple(args.type or ()), providers=tuple(args.provider or ()),
+                activity_id=args.activity_id, try_unverified_sport=args.try_unverified_sport,
             )
     except (CorosError, OSError, ValueError, requests.RequestException, sqlite3.Error) as exc:
         code = getattr(exc, "code", "coros_export_failed")
@@ -140,6 +142,11 @@ def add_coros_commands(subparsers):
     export.add_argument("--activity-id", help="Limit a pilot to one Intervals activity ID.")
     export.add_argument("--limit", type=int, default=1)
     export.add_argument("--type", action="append", help="Limit to an Intervals activity type.")
+    export.add_argument("--provider", action="append", help="Limit to an Intervals provider or source.")
+    export.add_argument(
+        "--try-unverified-sport", action="store_true",
+        help="Permit an operator-approved single activity from an unverified import mode.",
+    )
     export.add_argument("--dry-run", action="store_true")
     export.add_argument("--json", action="store_true", help="Emit the status-only JSON result (default).")
     export.set_defaults(func=export_coros)

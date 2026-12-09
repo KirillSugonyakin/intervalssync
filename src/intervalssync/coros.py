@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
@@ -50,6 +50,7 @@ class CorosActivity:
     start: int
     duration: int | None = None
     sport_type: int | None = None
+    local_day: date | None = None
 
 
 def _identifier(value) -> str:
@@ -111,6 +112,7 @@ class CorosClient:
             raise CorosError(failure) from None
 
     def check_session(self) -> None:
+        self._checked = False
         account = self._data("GET", "/account/query")
         try:
             account_id = _identifier(account["userId"])
@@ -163,7 +165,21 @@ class CorosClient:
                             duration = None
                     sport = item.get("sportType")
                     sport_type = int(sport) if sport is not None else None
-                    found[label] = CorosActivity(label, start, duration, sport_type)
+                    reported_day = item.get("date")
+                    offset = item.get("startTimezone")
+                    local_day = None
+                    if reported_day is not None:
+                        local_day = datetime.strptime(str(reported_day), "%Y%m%d").date()
+                    elif offset is not None:
+                        quarters = int(offset)
+                        if not -48 <= quarters <= 56:
+                            raise ValueError
+                        local_day = (
+                            datetime.fromtimestamp(start, timezone.utc) + timedelta(minutes=quarters*15)
+                        ).date()
+                    if local_day is not None and not start_day <= local_day <= end_day:
+                        raise ValueError
+                    found[label] = CorosActivity(label, start, duration, sport_type, local_day)
                 if page == pages:
                     if len(found) != count:
                         raise ValueError
@@ -280,10 +296,17 @@ class CorosClient:
         except (AttributeError, ValueError):
             raise CorosError("coros_registration_unknown") from None
 
-    def import_status(self, job_id: str) -> ImportObservation:
+    def _import_jobs(self) -> list:
         jobs = self._data("POST", "/activity/fit/getImportSportList", json={"size": 50})
         if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
             raise CorosError("coros_import_status_invalid")
+        return jobs
+
+    def check_import_access(self) -> None:
+        self._import_jobs()
+
+    def import_status(self, job_id: str) -> ImportObservation:
+        jobs = self._import_jobs()
         matches = [job for job in jobs if str(job.get("id") or job.get("idString")) == job_id]
         if len(matches) != 1:
             return ImportObservation(ImportStatus.UNKNOWN)

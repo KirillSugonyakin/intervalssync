@@ -14,6 +14,13 @@ from .coros_fingerprint import FitIdentity
 from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
 
 
+# Training Hub lists neither rowing nor Nordic skiing among its documented
+# import modes. Keep these out of recurring sync until a pilot confirms support.
+UNVERIFIED_TRAINING_HUB_TYPES = frozenset({
+    "Rowing", "VirtualRow", "NordicSki", "NordicSkiing", "CrossCountrySkiing", "SkiErg",
+})
+
+
 class IntervalsActivities:
     def __init__(self, http, api_key):
         self.http = http
@@ -60,11 +67,12 @@ def _delay(row, error=None):
 
 
 def export_coros_activities(
-    intervals, coros, ledger, *, oldest, newest, dry_run=False, limit=1, types=(), activity_id=None
+    intervals, coros, ledger, *, oldest, newest, dry_run=False, limit=1,
+    types=(), providers=(), activity_id=None, try_unverified_sport=False,
 ):
     summary = dict.fromkeys((
         "listed", "selected", "downloaded", "uploaded", "verified", "linked",
-        "skipped", "failed", "conflicted", "pending", "source_missing",
+        "skipped", "failed", "conflicted", "pending", "source_missing", "unsupported",
     ), 0)
     now = int(time.time())
     if ledger.throttled(now):
@@ -77,6 +85,11 @@ def export_coros_activities(
         if exc.code == "coros_rate_limited" and not dry_run:
             ledger.defer_account(now + _delay(None, exc))
         raise
+    if dry_run and activity_id is not None:
+        coros.check_import_access()
+    if try_unverified_sport and (activity_id is None or limit != 1):
+        raise CorosError("coros_export_range_invalid")
+    providers = {provider.casefold() for provider in providers}
     activities = {item["id"]: item for item in intervals.discover(oldest, newest)}
     summary["listed"] = len(activities)
     target_activity_id = activity_id
@@ -115,7 +128,13 @@ def export_coros_activities(
             )
 
         try:
-            if saved and state != "verified" and saved["next_attempt_at"] > now:
+            approved_sport_pilot = (
+                try_unverified_sport and state == "held" and saved["reason"] == "coros_sport_unverified"
+            )
+            if (
+                saved and state != "verified" and saved["next_attempt_at"] > now
+                and not approved_sport_pilot
+            ):
                 summary["pending"] += 1
                 continue
 
@@ -129,6 +148,8 @@ def export_coros_activities(
                     or identity_matches(close[0], saved["fit_sha256"], saved["trace_sha256"])
                 )
                 if proven:
+                    if close[0].local_day != day:
+                        raise CorosError("coros_calendar_day_mismatch")
                     if dry_run or record("verified", label=close[0].label):
                         summary["verified"] += 1
                     continue
@@ -143,7 +164,11 @@ def export_coros_activities(
             item = activities.get(activity_id)
             if item is None:
                 item = intervals.get(activity_id)
-            if is_coros_metadata(item) or (types and item.get("type") not in types):
+            source = item.get("oauth_client_name") or item.get("source") or ""
+            if (
+                is_coros_metadata(item) or (types and item.get("type") not in types)
+                or (providers and str(source).casefold() not in providers)
+            ):
                 summary["skipped"] += 1
                 continue
             start, day, offset = _activity_time(item)
@@ -151,9 +176,19 @@ def export_coros_activities(
                 continue
             if not dry_run and not saved:
                 ledger.ensure(activity_id, now)
+            if state != "verified" and not try_unverified_sport and (
+                item.get("type") in UNVERIFIED_TRAINING_HUB_TYPES
+                or re.search(r"(?:row|ski)\s*erg", str(item.get("device_name", "")), re.IGNORECASE)
+            ):
+                record("held", now + 3600, reason="coros_sport_unverified")
+                summary["unsupported"] += 1
+                continue
             remote = live(day)
             if state == "verified":
-                if any(remote_item.label == saved["label_id"] for remote_item in remote):
+                if any(
+                    remote_item.label == saved["label_id"] and remote_item.local_day == day
+                    for remote_item in remote
+                ):
                     summary["skipped"] += 1
                 else:
                     summary["conflicted"] += 1
@@ -177,7 +212,10 @@ def export_coros_activities(
             identity = FitIdentity.from_fit(fit)
             if close:
                 # Time and duration alone cannot safely establish an identity.
-                if len(close) == 1 and identity_matches(close[0], identity.sha256, identity.trace_sha256):
+                if (
+                    len(close) == 1 and close[0].local_day == day
+                    and identity_matches(close[0], identity.sha256, identity.trace_sha256)
+                ):
                     if dry_run or record(
                         "verified", label=close[0].label, digest=identity.sha256, trace=identity.trace_sha256,
                         provider_id=_provider_id(item), day=day.isoformat(), start=start,
