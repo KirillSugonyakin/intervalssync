@@ -5,8 +5,12 @@ Activity upload/dedup, calendar workout fetch, and sport-settings lookup.
 
 from __future__ import annotations
 
+import gzip
+import io
+import re
+import zlib
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from math import isfinite
 from pathlib import Path
@@ -20,6 +24,90 @@ INTERVALS_ACTIVITY_URL = "https://intervals.icu/api/v1/activity"
 INTERVALS_EVENTS_URL = "https://intervals.icu/api/v1/athlete/0/events"
 INTERVALS_SPORT_SETTINGS_URL = "https://intervals.icu/api/v1/athlete/0/sport-settings"
 INTERVALS_ATHLETE_URL = "https://intervals.icu/api/v1/athlete/0"
+
+
+COROS_ACTIVITY_FIELDS = (
+    "id,type,source,oauth_client_id,oauth_client_name,device_name,file_type,"
+    "external_id,start_date,start_date_local,elapsed_time,distance"
+)
+MAX_ORIGINAL_FIT_BYTES = 16 * 1024 * 1024
+
+
+class ActivityReadError(ValueError):
+    """Fixed diagnostic for a completed activity read."""
+
+
+def _activity_path(activity_id: str) -> str:
+    if not re.fullmatch(r"i[0-9]+", activity_id):
+        raise ActivityReadError("activity_id_invalid")
+    return f"{INTERVALS_ACTIVITY_URL}/{activity_id}"
+
+
+def fetch_completed_activities(api_key, oldest, newest, *, http) -> list[dict]:
+    response = http.get(
+        INTERVALS_ACTIVITIES_URL,
+        params={
+            "oldest": oldest.isoformat(),
+            "newest": (newest + timedelta(days=1)).isoformat(),
+            "fields": COROS_ACTIVITY_FIELDS,
+        },
+        auth=("API_KEY", api_key),
+        allow_redirects=False,
+        timeout=(5, 30),
+    )
+    if response.status_code != 200:
+        raise ActivityReadError("activity_listing_failed")
+    rows = response.json()
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in rows
+    ):
+        raise ActivityReadError("activity_listing_invalid")
+    if len({row["id"] for row in rows}) != len(rows):
+        raise ActivityReadError("activity_listing_invalid")
+    return rows
+
+
+def fetch_completed_activity(api_key, activity_id, *, http) -> dict:
+    response = http.get(
+        _activity_path(activity_id), auth=("API_KEY", api_key),
+        allow_redirects=False, timeout=(5, 30),
+    )
+    if response.status_code != 200:
+        raise ActivityReadError("activity_lookup_failed")
+    row = response.json()
+    if not isinstance(row, dict) or row.get("id") != activity_id:
+        raise ActivityReadError("activity_lookup_invalid")
+    return row
+
+
+def download_original_fit(api_key, activity_id, *, http) -> bytes:
+    body = bytearray()
+    with http.get(
+        _activity_path(activity_id) + "/file",
+        auth=("API_KEY", api_key),
+        allow_redirects=False,
+        timeout=(5, 30),
+        stream=True,
+    ) as response:
+        if response.status_code != 200:
+            raise ActivityReadError("activity_file_unavailable")
+        for chunk in response.iter_content(chunk_size=65536):
+            if len(body) + len(chunk) > MAX_ORIGINAL_FIT_BYTES:
+                raise ActivityReadError("activity_file_too_large")
+            body.extend(chunk)
+    try:
+        if body.startswith(b"\x1f\x8b"):
+            with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
+                body = gz.read(MAX_ORIGINAL_FIT_BYTES + 1)
+    except (OSError, EOFError, zlib.error):
+        raise ActivityReadError("activity_gzip_invalid") from None
+    if len(body) > MAX_ORIGINAL_FIT_BYTES:
+        raise ActivityReadError("activity_file_too_large")
+    if len(body) < 14 or body[0] not in (12, 14) or body[8:12] != b".FIT":
+        raise ActivityReadError("activity_fit_invalid")
+    if len(body) != body[0] + int.from_bytes(body[4:8], "little") + 2:
+        raise ActivityReadError("activity_fit_invalid")
+    return bytes(body)
 
 
 @dataclass

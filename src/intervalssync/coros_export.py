@@ -1,0 +1,240 @@
+"""Completed Intervals.icu FIT delivery with durable COROS reconciliation."""
+
+import random
+import re
+import time
+from datetime import date, datetime, timedelta
+from hashlib import sha256
+
+import requests
+
+from . import intervals_icu
+from .coros import CorosError, ImportObservation, ImportStatus
+from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
+
+
+class IntervalsActivities:
+    def __init__(self, http, api_key):
+        self.http = http
+        self.api_key = api_key
+
+    def discover(self, oldest, newest):
+        return intervals_icu.fetch_completed_activities(self.api_key, oldest, newest, http=self.http)
+
+    def get(self, activity_id):
+        return intervals_icu.fetch_completed_activity(self.api_key, activity_id, http=self.http)
+
+    def original_fit(self, activity_id):
+        return intervals_icu.download_original_fit(self.api_key, activity_id, http=self.http)
+
+
+def _activity_time(row):
+    start = datetime.fromisoformat(row["start_date"])
+    local = datetime.fromisoformat(row["start_date_local"])
+    if start.utcoffset() != timedelta(0):
+        raise ValueError("activity_time_invalid")
+    difference = local.replace(tzinfo=None) - start.replace(tzinfo=None)
+    quarters, seconds = divmod(difference.total_seconds(), 900)
+    if seconds or not -48 <= quarters <= 56:
+        raise ValueError("activity_timezone_unknown")
+    return int(start.timestamp()), local.date(), int(quarters)
+
+
+def _provider_id(row):
+    external = row.get("external_id")
+    provider = row.get("oauth_client_id")
+    if row.get("source") == "OAUTH_CLIENT" and provider and isinstance(external, str) and external:
+        return sha256(f"{provider}\0{external}".encode()).hexdigest()
+    return None
+
+
+def _nearby(remote, start):
+    return [item for item in remote if abs(item.start - start) <= 300]
+
+
+def _delay(row, error=None):
+    attempts = row["attempt_count"] if row is not None else 0
+    seconds = min(3600, 60 * 2 ** min(attempts, 6)) + random.randint(0, 15)
+    return max(seconds, getattr(error, "retry_after", 0))
+
+
+def export_coros_activities(
+    intervals, coros, ledger, *, oldest, newest, dry_run=False, limit=1, types=(), activity_id=None
+):
+    summary = dict.fromkeys((
+        "listed", "selected", "downloaded", "uploaded", "verified", "linked",
+        "skipped", "failed", "conflicted", "pending", "source_missing",
+    ), 0)
+    now = int(time.time())
+    if ledger.throttled(now):
+        summary["pending"] = 1
+        return {"ok": True, "code": "coros_rate_limited", **summary}
+    try:
+        coros.check_session()
+    except CorosError as exc:
+        if exc.code == "coros_rate_limited" and not dry_run:
+            ledger.defer_account(now + _delay(None, exc))
+        raise
+    activities = {item["id"]: item for item in intervals.discover(oldest, newest)}
+    summary["listed"] = len(activities)
+    target_activity_id = activity_id
+    if target_activity_id is not None and not re.fullmatch(r"i[0-9]+", target_activity_id):
+        raise CorosError("coros_activity_id_invalid")
+    windows = {}
+    failure_code = None
+
+    def live(day):
+        if day not in windows:
+            windows[day] = coros.list_activities(day - timedelta(days=1), day + timedelta(days=1))
+        return windows[day]
+
+    queued = {item["activity_id"]: item for item in ledger.due(now)}
+    discovered = sorted(activities, key=lambda key: str(activities[key].get("start_date", "")))
+    candidates = dict.fromkeys((*queued, *discovered))
+    if target_activity_id is not None:
+        if target_activity_id not in candidates:
+            raise CorosError("coros_activity_not_in_window")
+        candidates = [target_activity_id]
+    for activity_id in candidates:
+        if not re.fullmatch(r"i[0-9]+", activity_id):
+            summary["source_missing"] += 1
+            continue
+        saved = ledger.get(activity_id)
+        state = saved["state"] if saved else "pending"
+        owned_token = None
+
+        def record(new_state, when=now, **fields):
+            return not dry_run and ledger.update(
+                activity_id, new_state, when, expected=state, token=owned_token, **fields
+            )
+
+        try:
+            if saved and state != "verified" and saved["next_attempt_at"] > now:
+                summary["pending"] += 1
+                continue
+
+            if saved and state in ("accepted", "submitting"):
+                day = date.fromisoformat(saved["local_day"])
+                close = _nearby(live(day), saved["start_time"])
+                job = saved["job_id"]
+                observation = coros.import_status(job) if job else ImportObservation(ImportStatus.UNKNOWN)
+                proven = len(close) == 1 and (
+                    (observation.status is ImportStatus.COMPLETE and observation.label == close[0].label)
+                    or coros.fit_digest(close[0]) == saved["fit_sha256"]
+                )
+                if proven:
+                    if dry_run or record("verified", label=close[0].label):
+                        summary["verified"] += 1
+                    continue
+                if observation.status is ImportStatus.FAILED:
+                    record("held", 2**62, reason="coros_import_failed")
+                    summary["failed"] += 1
+                else:
+                    record(state, now + _delay(saved), reason="coros_outcome_pending")
+                    summary["pending"] += 1
+                continue
+
+            item = activities.get(activity_id)
+            if item is None:
+                item = intervals.get(activity_id)
+            if is_coros_metadata(item) or (types and item.get("type") not in types):
+                summary["skipped"] += 1
+                continue
+            start, day, offset = _activity_time(item)
+            if activity_id not in queued and not oldest <= day <= newest:
+                continue
+            if not dry_run and not saved:
+                ledger.ensure(activity_id, now)
+            remote = live(day)
+            if state == "verified":
+                if any(remote_item.label == saved["label_id"] for remote_item in remote):
+                    summary["skipped"] += 1
+                else:
+                    summary["conflicted"] += 1
+                continue
+            duration = item.get("elapsed_time")
+            if type(duration) is not int or duration < 1:
+                duration = None
+            close = _nearby(remote, start)
+            if summary["selected"] >= limit:
+                continue
+            if item.get("file_type") != "fit":
+                record("held", now + 3600, reason="original_fit_unavailable")
+                summary["source_missing"] += 1
+                continue
+            fit = intervals.original_fit(activity_id)
+            summary["downloaded"] += 1
+            if classify_origin(item, fit) is not OriginDecision.ELIGIBLE:
+                record("held", now + 3600, reason="activity_origin_ineligible")
+                summary["skipped"] += 1
+                continue
+            digest = sha256(fit).hexdigest()
+            if close:
+                # Time and duration alone cannot safely establish an identity.
+                if len(close) == 1 and coros.fit_digest(close[0]) == digest:
+                    if dry_run or record(
+                        "verified", label=close[0].label, digest=digest,
+                        provider_id=_provider_id(item), day=day.isoformat(), start=start,
+                    ):
+                        summary["linked"] += 1
+                        continue
+                record("held", now + 3600, reason="possible_destination_duplicate")
+                summary["conflicted"] += 1
+                continue
+            summary["selected"] += 1
+            if dry_run:
+                continue
+            if state == "held":
+                if not record("pending"):
+                    continue
+                state = "pending"
+            owned_token = ledger.claim(
+                activity_id, now, day=day.isoformat(), start=start,
+                duration=duration, digest=digest, provider_id=_provider_id(item),
+            )
+            if not owned_token:
+                if state in ("pending", "retry"):
+                    record("held", now + 3600, reason="possible_local_duplicate")
+                summary["conflicted"] += 1
+                continue
+            state = "staging"
+
+            def before_register():
+                nonlocal state
+                if not ledger.begin_registration(activity_id, owned_token, int(time.time())):
+                    raise CorosError("coros_claim_lost")
+                state = "submitting"
+
+            job = coros.submit_fit(fit, timezone_quarters=offset, before_register=before_register)
+            if not record("accepted", job=job):
+                summary["failed"] += 1
+                break
+            windows.clear()
+            summary["uploaded"] += 1
+            summary["pending"] += 1
+        except (CorosError, requests.RequestException, ValueError, KeyError, TypeError) as error:
+            code = getattr(error, "code", "activity_read_failed")
+            if state == "submitting" and code.startswith("coros_registration"):
+                next_state = "submitting"
+            elif state in ("pending", "retry", "staging", "submitting"):
+                next_state = "retry"
+                if state == "submitting" and saved and saved["state"] == "submitting":
+                    next_state = state
+            else:
+                next_state = state
+            if code != "coros_claim_lost" and not dry_run and ledger.get(activity_id) is not None:
+                record(next_state, now + _delay(saved, error), reason=code)
+            summary["failed"] += 1
+            failure_code = code
+            if code in ("coros_rate_limited", "coros_registration_rate_limited") and not dry_run:
+                ledger.defer_account(now + _delay(saved, error))
+            if code in (
+                "coros_reauthorization_required", "coros_registration_auth_unknown",
+                "coros_rate_limited", "coros_registration_rate_limited", "coros_listing_incomplete", "coros_read_failed",
+            ):
+                break
+
+    result = {"ok": summary["failed"] == 0, **summary}
+    if failure_code:
+        result["code"] = failure_code
+    return result

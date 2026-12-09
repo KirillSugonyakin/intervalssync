@@ -815,6 +815,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sync_rider_settings_parser.set_defaults(func=cmd_sync_rider_settings)
 
+    from .coros_commands import add_coros_commands
+
+    add_coros_commands(subparsers)
     return parser
 
 

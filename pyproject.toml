@@ -6,7 +6,7 @@ version = "0.0.0"
 description = "Sync cycling activities from iGPSPORT or Bryton Active to intervals.icu"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "third_party/pelocore/LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "dropbox>=12.0.2",
