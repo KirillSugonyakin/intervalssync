@@ -12,6 +12,7 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from math import floor, isfinite
 from typing import Any, Callable
 
 import requests
@@ -24,6 +25,8 @@ from .region import IgpRegionConfig, resolve_region
 IGPS_API = "https://prod.en.igpsport.com"
 IGPS_WORKOUT_LIST_URL = f"{IGPS_API}/service/mobile/api/WorkOut/CustomWorkout"
 IGPS_WORKOUT_EDIT_URL = f"{IGPS_API}/service/mobile/api/WorkOut/EditCustomWorkOut"
+_RAMP_STEP_SECONDS = 60
+_MAX_RAMP_STEPS = 12
 
 # intervals.icu cycling types we accept in v1.
 _CYCLING_TYPES = frozenset(
@@ -587,7 +590,7 @@ def _primary_target(step: dict[str, Any], target: str) -> dict[str, Any] | None:
 
 
 def _assert_supported_step(step: dict[str, Any], target: str) -> None:
-    for field in ("ramp", "freeride", "maxeffort"):
+    for field in ("freeride", "maxeffort"):
         if step.get(field):
             raise UnsupportedWorkoutError(f"unsupported step feature: {field}")
     if isinstance(step.get("pace"), dict):
@@ -616,17 +619,93 @@ def _step_length(step: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _ramp_number(value: Any, field: str) -> float:
+    try:
+        number = None if isinstance(value, bool) else _num(value)
+    except OverflowError:
+        number = None
+    if number is None or not isfinite(number) or number < 0:
+        raise UnsupportedWorkoutError(f"ramp {field} must be finite and nonnegative")
+    return number
+
+
+def _expand_power_ramp(step: dict[str, Any], target: str) -> list[dict[str, Any]]:
+    """Approximate a timed power ramp with fixed targets at segment midpoints."""
+    if step["ramp"] is not True:
+        raise UnsupportedWorkoutError("ramp flag must be a boolean")
+    if step.get("reps") or step.get("steps"):
+        raise UnsupportedWorkoutError("ramp cannot contain a repetition block")
+    if target == "HR" or any(
+        isinstance(step.get(key), dict)
+        for key in ("hr", "_hr", "secondary_hr", "pace", "_pace")
+    ):
+        raise UnsupportedWorkoutError("ramp requires power as its only primary target")
+    if step.get("distance") is not None or step.get("until_lap_press"):
+        raise UnsupportedWorkoutError("ramp requires a fixed time duration")
+    duration = _integer(
+        _ramp_number(step.get("duration"), "duration"), field="ramp duration", positive=True
+    )
+
+    resolved = step.get("_power")
+    source = resolved if isinstance(resolved, dict) else step.get("power")
+    if not isinstance(source, dict):
+        raise UnsupportedWorkoutError("ramp requires start and end power")
+    start = _ramp_number(source.get("start"), "start power")
+    end = _ramp_number(source.get("end"), "end power")
+    cadence = step.get("cadence")
+    if isinstance(cadence, dict):
+        for key in ("start", "end", "value"):
+            if cadence.get(key) is not None:
+                _ramp_number(cadence[key], "cadence")
+
+    target_key = "_power" if isinstance(resolved, dict) else "power"
+    units = "w" if target_key == "_power" else str(source.get("units") or "").lower()
+    if units not in {"%ftp", "w", "watt", "watts"}:
+        raise UnsupportedWorkoutError("ramp requires power in watts or percent of FTP")
+
+    segment_count = min(
+        _MAX_RAMP_STEPS, (duration + _RAMP_STEP_SECONDS - 1) // _RAMP_STEP_SECONDS
+    )
+    base = {
+        key: value
+        for key, value in step.items()
+        if key not in {"ramp", "power", "_power"}
+    }
+    segments = []
+    left = 0
+    for index in range(1, segment_count + 1):
+        right = index * duration // segment_count
+        midpoint = (left + right) / (2 * duration)
+        power = floor(start + (end - start) * midpoint + 0.5)
+        segments.append(
+            {
+                **base,
+                "duration": right - left,
+                target_key: {"value": power, "units": units},
+            }
+        )
+        left = right
+    return segments
+
+
+def _map_icu_steps(steps: list[Any], target: str) -> list[dict[str, Any]]:
+    structure = []
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            continue
+        variants = _expand_power_ramp(step, target) if step.get("ramp") else [step]
+        for variant in variants:
+            mapped = _map_icu_step(variant, index, target)
+            if mapped is not None:
+                structure.append(mapped)
+    return structure
+
+
 def _map_icu_step(step: dict[str, Any], index: int, target: str) -> dict[str, Any] | None:
     reps = step.get("reps")
     nested = step.get("steps")
     if reps and isinstance(nested, list) and nested:
-        child_steps = []
-        for i, child in enumerate(nested, start=1):
-            if not isinstance(child, dict):
-                continue
-            mapped = _map_icu_step(child, i, target)
-            if mapped is not None:
-                child_steps.append(mapped)
+        child_steps = _map_icu_steps(nested, target)
         if not child_steps:
             return None
         return {
@@ -703,13 +782,7 @@ def icu_workout_doc_to_igps(
         return None
 
     target = _workout_target(workout_doc)
-    structure: list[dict[str, Any]] = []
-    for i, step in enumerate(raw_steps, start=1):
-        if not isinstance(step, dict):
-            continue
-        mapped = _map_icu_step(step, i, target)
-        if mapped is not None:
-            structure.append(mapped)
+    structure = _map_icu_steps(raw_steps, target)
 
     if not structure:
         return None
