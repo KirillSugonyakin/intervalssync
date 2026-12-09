@@ -45,14 +45,18 @@ def reply(data):
     return response
 
 
-def test_upload_uses_authorized_storage_grant_and_returns_job():
+@pytest.mark.parametrize(("region", "proxy", "bucket", "storage_region"), [
+    ("en", "training.coros.com", "coros-s3", "us-east-1"),
+    ("eu", "trainingeu.coros.com", "eu-coros", "eu-central-1"),
+])
+def test_upload_uses_authorized_storage_grant_and_returns_job(region, proxy, bucket, storage_region):
     import base64
     import json
     from intervalssync.coros import CorosClient
 
     credentials = {
         "AccessKeyId": "synthetic", "SecretAccessKey": "synthetic", "SessionToken": "synthetic",
-        "Region": "us-east-1", "Bucket": "coros-s3",
+        "Region": storage_region, "Bucket": bucket,
     }
     grant = Mock(status_code=200)
     grant.json.return_value = {"code": 200, "data": {
@@ -62,12 +66,15 @@ def test_upload_uses_authorized_storage_grant_and_returns_job():
     http.request.side_effect = [
         reply({"userId": "123"}), grant, Mock(status_code=200), reply({"id": "job1"}),
     ]
-    client = CorosClient(http, region="en", token="fake", account_id="123")
+    client = CorosClient(http, region=region, token="fake", account_id="123")
     client.check_session()
     assert client.submit_fit(b"original", timezone_quarters=4, before_register=lambda: None) == "job1"
+    storage = http.request.call_args_list[1]
+    assert storage.args[1] == f"https://{proxy}/api/proxy/oss/sts"
+    assert storage.kwargs["params"]["bucket"] == bucket
     put = http.request.call_args_list[2]
     assert put.args[0] == "PUT"
-    assert put.args[1].startswith("https://coros-s3.s3.us-east-1.amazonaws.com/")
+    assert put.args[1].startswith(f"https://{bucket}.s3.{storage_region}.amazonaws.com/")
     assert put.kwargs["headers"]["x-amz-security-token"] == "synthetic"
     assert "AccessToken" not in put.kwargs["headers"]
     params = json.loads(http.request.call_args.kwargs["files"]["jsonParameter"][1])

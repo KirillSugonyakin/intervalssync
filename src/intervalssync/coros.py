@@ -16,8 +16,8 @@ from .coros_fingerprint import FitIdentity
 from .coros_upload_primitives import S3Credentials, build_upload_zip, sigv4_authorization
 
 REGIONS = {
-    "eu": ("teameuapi.coros.com", "eu-coros", {"eu-central-1"}),
-    "en": ("teamapi.coros.com", "coros-s3", {"us-west-1", "us-east-1"}),
+    "eu": ("teameuapi.coros.com", "trainingeu.coros.com", "eu-coros", {"eu-central-1"}),
+    "en": ("teamapi.coros.com", "training.coros.com", "coros-s3", {"us-west-1", "us-east-1"}),
 }
 # The web proxy wraps its JSON storage grant in this legacy framing.
 _STORAGE_FRAME = "9y78gpoERW4lBNYL"
@@ -63,7 +63,7 @@ class CorosClient:
     def __init__(self, http, *, region: str, token: str, account_id: str | None):
         if region not in REGIONS or not re.fullmatch(r"[A-Za-z0-9_.=~+/-]{1,4096}", token):
             raise CorosError("coros_session_invalid")
-        host, self.bucket, self.storage_regions = REGIONS[region]
+        host, self.training_hub_host, self.bucket, self.storage_regions = REGIONS[region]
         self.base = f"https://{host}"
         self.region = region
         self._token = token
@@ -224,7 +224,7 @@ class CorosClient:
 
     def _storage_grant(self) -> S3Credentials:
         response = self._request(
-            "GET", "https://training.coros.com/api/proxy/oss/sts",
+            "GET", f"https://{self.training_hub_host}/api/proxy/oss/sts",
             params={"bucket": self.bucket, "service": "aws", "v": "2"},
             headers={"Cookie": f"CPL-coros-token={self._token}"},
             failure="coros_staging_failed",
