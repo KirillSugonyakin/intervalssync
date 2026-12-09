@@ -10,6 +10,7 @@ import requests
 
 from . import intervals_icu
 from .coros import CorosError, ImportObservation, ImportStatus
+from .coros_fingerprint import FitIdentity
 from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
 
 
@@ -68,7 +69,8 @@ def export_coros_activities(
     now = int(time.time())
     if ledger.throttled(now):
         summary["pending"] = 1
-        return {"ok": True, "code": "coros_rate_limited", **summary}
+        summary["failed"] = 1
+        return {"ok": False, "code": "coros_rate_limited", **summary}
     try:
         coros.check_session()
     except CorosError as exc:
@@ -87,6 +89,10 @@ def export_coros_activities(
         if day not in windows:
             windows[day] = coros.list_activities(day - timedelta(days=1), day + timedelta(days=1))
         return windows[day]
+
+    def identity_matches(remote_activity, digest, trace):
+        observed = coros.fit_identity(remote_activity)
+        return observed is not None and observed.matches(digest, trace)
 
     queued = {item["activity_id"]: item for item in ledger.due(now)}
     discovered = sorted(activities, key=lambda key: str(activities[key].get("start_date", "")))
@@ -120,7 +126,7 @@ def export_coros_activities(
                 observation = coros.import_status(job) if job else ImportObservation(ImportStatus.UNKNOWN)
                 proven = len(close) == 1 and (
                     (observation.status is ImportStatus.COMPLETE and observation.label == close[0].label)
-                    or coros.fit_digest(close[0]) == saved["fit_sha256"]
+                    or identity_matches(close[0], saved["fit_sha256"], saved["trace_sha256"])
                 )
                 if proven:
                     if dry_run or record("verified", label=close[0].label):
@@ -168,12 +174,12 @@ def export_coros_activities(
                 record("held", now + 3600, reason="activity_origin_ineligible")
                 summary["skipped"] += 1
                 continue
-            digest = sha256(fit).hexdigest()
+            identity = FitIdentity.from_fit(fit)
             if close:
                 # Time and duration alone cannot safely establish an identity.
-                if len(close) == 1 and coros.fit_digest(close[0]) == digest:
+                if len(close) == 1 and identity_matches(close[0], identity.sha256, identity.trace_sha256):
                     if dry_run or record(
-                        "verified", label=close[0].label, digest=digest,
+                        "verified", label=close[0].label, digest=identity.sha256, trace=identity.trace_sha256,
                         provider_id=_provider_id(item), day=day.isoformat(), start=start,
                     ):
                         summary["linked"] += 1
@@ -190,7 +196,8 @@ def export_coros_activities(
                 state = "pending"
             owned_token = ledger.claim(
                 activity_id, now, day=day.isoformat(), start=start,
-                duration=duration, digest=digest, provider_id=_provider_id(item),
+                duration=duration, digest=identity.sha256, trace=identity.trace_sha256,
+                provider_id=_provider_id(item),
             )
             if not owned_token:
                 if state in ("pending", "retry"):

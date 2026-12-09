@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 from unittest.mock import Mock
 
+from intervalssync.coros_fingerprint import FitIdentity
 from intervalssync.coros import CorosActivity, CorosError, ImportObservation, ImportStatus
 
 DAY = date(2026, 12, 9)
@@ -103,7 +104,7 @@ def test_existing_exact_fit_is_linked_without_registering(database, monkeypatch)
     monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
     intervals, dest = source()
     dest.list_activities.return_value = [CorosActivity("label-1", START, 1200, 201)]
-    dest.fit_digest.return_value = coros_export.sha256(b"fit").hexdigest()
+    dest.fit_identity.return_value = FitIdentity.from_fit(b"fit")
     with DeliveryLedger(database, "eu:1") as ledger:
         report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
         assert report["linked"] == 1
@@ -181,7 +182,7 @@ def test_completed_job_without_identity_does_not_claim_nearby_native_record(data
     with DeliveryLedger(database, "eu:1") as ledger:
         coros_export.export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
         destination.list_activities.return_value = [CorosActivity("native-id", START, 1200)]
-        destination.fit_digest.return_value = "different"
+        destination.fit_identity.return_value = FitIdentity("different", None)
         summary = coros_export.export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
         assert summary["verified"] == 0
         assert ledger.get("i1")["state"] == "accepted"

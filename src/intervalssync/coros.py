@@ -5,13 +5,14 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from enum import StrEnum
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import requests
 
+from .coros_fingerprint import FitIdentity
 from .coros_upload_primitives import S3Credentials, build_upload_zip, sigv4_authorization
 
 REGIONS = {
@@ -121,6 +122,10 @@ class CorosClient:
         self._checked = True
 
     def list_activities(self, start_day, end_day) -> list[CorosActivity]:
+        # The query is by local calendar day. A UTC day of slack on either
+        # edge covers an account/recording offset without accepting stale pages.
+        earliest = datetime.combine(start_day - timedelta(days=1), time.min, timezone.utc).timestamp()
+        latest = datetime.combine(end_day + timedelta(days=2), time.min, timezone.utc).timestamp()
         found = {}
         expected = None
         total_pages = None
@@ -149,7 +154,7 @@ class CorosClient:
                 for item in rows:
                     label = _identifier(item["labelId"])
                     start = int(item["startTime"])
-                    if label in found or start <= 0:
+                    if label in found or not earliest <= start < latest:
                         raise ValueError
                     duration = item.get("totalTime", item.get("duration"))
                     if duration is not None:
@@ -167,7 +172,7 @@ class CorosClient:
                 raise CorosError("coros_listing_incomplete") from None
         raise CorosError("coros_listing_incomplete")
 
-    def fit_digest(self, activity: CorosActivity) -> str | None:
+    def fit_identity(self, activity: CorosActivity) -> FitIdentity | None:
         if activity.sport_type is None:
             return None
         data = self._data(
@@ -186,8 +191,7 @@ class CorosClient:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise CorosError("coros_export_url_invalid") from None
-        digest = hashlib.sha256()
-        size = 0
+        body = bytearray()
         try:
             with self._http.get(
                 url, stream=True, timeout=TIMEOUT, allow_redirects=False,
@@ -195,13 +199,12 @@ class CorosClient:
                 if response.status_code != 200:
                     return None
                 for chunk in response.iter_content(chunk_size=65536):
-                    size += len(chunk)
-                    if size > 16 * 1024 * 1024:
+                    if len(body) + len(chunk) > 16 * 1024 * 1024:
                         return None
-                    digest.update(chunk)
+                    body.extend(chunk)
         except requests.RequestException:
             return None
-        return digest.hexdigest() if size else None
+        return FitIdentity.from_fit(bytes(body)) if body[8:12] == b".FIT" else None
 
     def _storage_grant(self) -> S3Credentials:
         response = self._request(

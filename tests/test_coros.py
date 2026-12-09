@@ -20,7 +20,7 @@ def test_session_and_complete_listing():
     http.request.side_effect = [
         reply({"userId": "123"}),
         reply({"count": 1, "pageNumber": 1, "totalPage": 1,
-               "dataList": [{"labelId": "23", "startTime": 1720000000}]}),
+               "dataList": [{"labelId": "23", "startTime": 1796810400}]}),
     ]
     client = CorosClient(http, region="eu", token="fake", account_id="123")
     client.check_session()
@@ -74,3 +74,16 @@ def test_upload_uses_authorized_storage_grant_and_returns_job():
     assert params["timezone"] == 4
     with zipfile.ZipFile(io.BytesIO(put.kwargs["data"])) as archive:
         assert archive.read(params["md5"] + "/activity.fit") == b"original"
+
+
+def test_stale_destination_listing_cannot_establish_absence():
+    from intervalssync.coros import CorosClient, CorosError
+
+    http = Mock()
+    http.request.return_value = reply({
+        "count": 1, "pageNumber": 1, "totalPage": 1,
+        "dataList": [{"labelId": "23", "startTime": 1720000000}],
+    })
+    client = CorosClient(http, region="eu", token="fake", account_id="123")
+    with pytest.raises(CorosError, match="coros_listing_incomplete"):
+        client.list_activities(date(2026, 12, 8), date(2026, 12, 9))

@@ -100,7 +100,10 @@ def export_coros(args):
             key = values.get("INTERVALSSYNC_INTERVALS_API_KEY") or key
         if not key:
             raise CorosError("intervals_key_required")
-        session = _load_session(args.session_file)
+        try:
+            session = _load_session(args.session_file)
+        except FileNotFoundError:
+            raise CorosError("coros_session_missing") from None
         account = f"{session['region']}:{session['account_id']}"
         with requests.Session() as http, DeliveryLedger(
             args.db_path, account, read_only=args.dry_run,

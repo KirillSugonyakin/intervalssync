@@ -3,7 +3,7 @@
 import re
 from enum import StrEnum
 
-from garmin_fit_sdk import Decoder, Stream
+from .coros_fingerprint import read_fit_messages
 
 
 class OriginDecision(StrEnum):
@@ -45,11 +45,8 @@ def classify_origin(
     if known_correlation:
         return OriginDecision.RETURNING_EXPORT
 
-    try:
-        messages, errors = Decoder(Stream.from_byte_array(bytearray(fit))).read()
-    except (ValueError, RuntimeError, TypeError, IndexError, KeyError):
-        return OriginDecision.UNKNOWN
-    if errors:
+    messages = read_fit_messages(fit)
+    if messages is None:
         return OriginDecision.UNKNOWN
     creators = messages.get("file_id_mesgs", []) + [
         item for item in messages.get("device_info_mesgs", [])

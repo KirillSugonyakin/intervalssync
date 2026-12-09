@@ -68,7 +68,7 @@ class DeliveryLedger:
                 (self.account, activity_id, now, now),
             )
 
-    def claim(self, activity_id, now, *, day, start, duration, digest, provider_id):
+    def claim(self, activity_id, now, *, day, start, duration, digest, provider_id, trace=None):
         """One process can enter registration for a source/FIT at a time."""
         token = uuid4().hex
         try:
@@ -77,7 +77,7 @@ class DeliveryLedger:
                     """update coros_activity_exports
                        set state='staging', attempt_count=attempt_count+1,
                            claim_token=?, next_attempt_at=?,
-                           local_day=?, start_time=?, duration_seconds=?, fit_sha256=?, provider_id=?
+                           local_day=?, start_time=?, duration_seconds=?, fit_sha256=?, trace_sha256=?, provider_id=?
                        where account=? and activity_id=? and next_attempt_at<=?
                          and state in ('pending','retry','staging')
                          and not exists (
@@ -86,7 +86,7 @@ class DeliveryLedger:
                              and other.state in ('staging','submitting','accepted','verified')
                              and other.start_time between ? and ?
                          )""",
-                    (token, now + 300, day, start, duration, digest, provider_id, self.account, activity_id, now,
+                    (token, now + 300, day, start, duration, digest, trace, provider_id, self.account, activity_id, now,
                      self.account, activity_id, start - 300, start + 300),
                 )
                 return token if cursor.rowcount == 1 else None
@@ -103,7 +103,7 @@ class DeliveryLedger:
             )
             return cursor.rowcount == 1
 
-    def update(self, activity_id, state, now, *, reason=None, job=None, label=None, digest=None, provider_id=None,
+    def update(self, activity_id, state, now, *, reason=None, job=None, label=None, digest=None, provider_id=None, trace=None,
                day=None, start=None, token=None, expected):
         try:
             with self.connection:
@@ -111,11 +111,12 @@ class DeliveryLedger:
                     """update coros_activity_exports set
                          state=?, next_attempt_at=?, reason=?,
                          job_id=coalesce(?,job_id), label_id=coalesce(?,label_id),
-                         fit_sha256=coalesce(?,fit_sha256), provider_id=coalesce(?,provider_id),
+                         fit_sha256=coalesce(?,fit_sha256), trace_sha256=coalesce(?,trace_sha256),
+                         provider_id=coalesce(?,provider_id),
                          local_day=coalesce(?,local_day), start_time=coalesce(?,start_time)
                        where account=? and activity_id=? and state=?
                          and (? is null or claim_token=?)""",
-                    (state, now, reason, job, label, digest, provider_id, day, start,
+                    (state, now, reason, job, label, digest, trace, provider_id, day, start,
                      self.account, activity_id, expected, token, token),
                 )
                 return cursor.rowcount == 1
