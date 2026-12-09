@@ -153,22 +153,80 @@ def test_icu_workout_doc_rejects_an_explicit_unmapped_secondary_target():
         )
 
 
-def test_icu_workout_doc_rejects_ramp_before_any_remote_write():
+def test_icu_workout_doc_approximates_timed_power_ramp_with_ordered_fixed_steps():
+    ramp = {
+        "duration": 125,
+        "warmup": True,
+        "ramp": True,
+        "power": {"start": 60, "end": 90, "units": "%ftp"},
+        "cadence": {"value": 85, "units": "rpm"},
+    }
+    doc = {"target": "POWER", "steps": [ramp]}
+    body = workout.icu_workout_doc_to_igps("Ramp", "", doc)
+    assert body is not None
+    data = body["data"]
+    assert data["totalTime"] == 125
+    steps = data["structure"]
+    assert [step["length"]["value"] for step in steps] == [41, 42, 42]
+    assert [step["intensityClass"] for step in steps] == ["WarmUp"] * 3
+    assert [step["intensityTarget"] for step in steps] == [
+        {"unit": "PercentOfFtp", "value": 0, "minValue": power, "maxValue": power}
+        for power in (65, 75, 85)
+    ]
+    assert all(step["secondaryIntensityTarget"]["minValue"] == 85 for step in steps)
+    assert ramp["ramp"] is True
+    again = workout.icu_workout_doc_to_igps("Ramp", "", doc)
+    assert workout.export_fingerprint(body) == workout.export_fingerprint(again)
+
+
+def test_icu_workout_doc_caps_descending_resolved_power_ramp_inside_repeat():
+    ramp = {
+        "duration": 780,
+        "ramp": True,
+        "cooldown": True,
+        "power": {"start": 80, "end": 50, "units": "%ftp"},
+        "_power": {"start": 240, "end": 120},
+    }
+    doc = {"steps": [{"reps": 2, "steps": [ramp]}]}
+    body = workout.icu_workout_doc_to_igps("Ramp repeats", "", doc)
+    assert body is not None
+    data = body["data"]
+    assert data["totalTime"] == 1560
+    repeat = data["structure"][0]
+    assert repeat["length"] == {"unit": "Repetition", "value": 2}
+    steps = repeat["steps"]
+    assert [step["length"]["value"] for step in steps] == [65] * 12
+    assert [step["intensityClass"] for step in steps] == ["CoolDown"] * 12
+    assert [step["intensityTarget"]["minValue"] for step in steps] == list(range(235, 124, -10))
+    assert {step["intensityTarget"]["unit"] for step in steps} == {"PowerCustom"}
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"until_lap_press": True},
+        {"distance": 1000},
+        {"power": {"value": 75, "units": "%ftp"}},
+        {"power": {"start": 60, "end": float("inf"), "units": "%ftp"}},
+        {"power": {"start": 60, "end": 75, "units": "unknown"}},
+        {"hr": {"start": 130, "end": 150, "units": "bpm"}},
+        {"_pace": {"start": 130, "end": 150}},
+        {"duration": True},
+        {"ramp": "false"},
+        {"power": {"start": True, "end": False, "units": "%ftp"}},
+        {"cadence": {"value": float("inf"), "units": "rpm"}},
+        {"reps": 2, "steps": [{"duration": 60}]},
+    ],
+)
+def test_icu_workout_doc_rejects_unsupported_ramp_forms(unsupported):
+    ramp = {
+        "duration": 300,
+        "ramp": True,
+        "power": {"start": 50, "end": 70, "units": "%ftp"},
+        **unsupported,
+    }
     with pytest.raises(workout.UnsupportedWorkoutError, match="ramp"):
-        workout.icu_workout_doc_to_igps(
-            "Ramp",
-            "",
-            {
-                "target": "POWER",
-                "steps": [
-                    {
-                        "duration": 300,
-                        "ramp": True,
-                        "power": {"start": 50, "end": 70, "units": "%ftp"},
-                    }
-                ],
-            },
-        )
+        workout.icu_workout_doc_to_igps("Ramp", "", {"steps": [ramp]})
 
 
 def test_icu_workout_doc_prefers_resolved_power_watts():
