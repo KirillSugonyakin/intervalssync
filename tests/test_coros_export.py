@@ -349,7 +349,12 @@ def test_concept2_virtual_row_registers_once_and_verifies(database, concept2_exp
     assert destination.submit_fit.call_args.args[0] == intervals.original_fit.return_value
 
 
-def test_concept2_virtual_row_outside_window_stays_held(database, concept2_export):
+@pytest.mark.parametrize(("state", "reason"), [
+    ("held", "coros_sport_unverified"),
+    ("held", "possible_destination_duplicate"),
+    ("retry", "activity_read_failed"),
+])
+def test_unsent_concept2_virtual_row_outside_window_is_deferred(database, concept2_export, state, reason):
     from intervalssync.coros_export import export_coros_activities
     from intervalssync.coros_export_state import DeliveryLedger
 
@@ -358,10 +363,12 @@ def test_concept2_virtual_row_outside_window_stays_held(database, concept2_expor
     next_day = date(2026, 12, 10)
     with DeliveryLedger(database, "eu:1") as ledger:
         ledger.ensure("i1", 0)
-        assert ledger.update("i1", "held", 0, expected="pending", reason="coros_sport_unverified")
+        assert ledger.update("i1", state, 0, expected="pending", reason=reason)
         report = export_coros_activities(intervals, destination, ledger, oldest=next_day, newest=next_day)
         assert report["uploaded"] == 0
         assert ledger.get("i1")["next_attempt_at"] > 0
+        assert ledger.get("i1")["state"] == state
+        assert ledger.get("i1")["reason"] == reason
     intervals.original_fit.assert_not_called()
     destination.submit_fit.assert_not_called()
 

@@ -179,12 +179,13 @@ def export_coros_activities(
             if not oldest <= day <= newest:
                 if activity_id not in queued:
                     continue
-                if (
-                    concept2_virtual_row and not try_unverified_sport
-                    and state == "held" and saved["reason"] == "coros_sport_unverified"
-                ):
-                    # Let later due entries progress when old holds fill the queue.
-                    record("held", now + 3600, reason="coros_sport_unverified")
+                if concept2_virtual_row and not try_unverified_sport:
+                    # Defer old rows so the bounded queue can reach other imports.
+                    if saved and not dry_run:
+                        ledger.update(
+                            activity_id, state, now + 3600, reason=saved["reason"],
+                            token=saved["claim_token"], expected=state,
+                        )
                     summary["skipped"] += 1
                     continue
             if not dry_run and not saved:
