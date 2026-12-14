@@ -15,7 +15,7 @@ from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
 
 
 # Training Hub lists neither rowing nor Nordic skiing among its documented
-# import modes. Keep these out of recurring sync until a pilot confirms support.
+# import modes. Keep these gated, with an exception for tested Concept2 virtual rows.
 UNVERIFIED_TRAINING_HUB_TYPES = frozenset({
     "Rowing", "VirtualRow", "NordicSki", "NordicSkiing", "CrossCountrySkiing", "SkiErg",
 })
@@ -172,11 +172,17 @@ def export_coros_activities(
                 summary["skipped"] += 1
                 continue
             start, day, offset = _activity_time(item)
-            if activity_id not in queued and not oldest <= day <= newest:
+            concept2_virtual_row = (
+                item.get("type") == "VirtualRow"
+                and str(item.get("source") or "").strip().casefold() == "concept2"
+            )
+            if not oldest <= day <= newest and (
+                activity_id not in queued or (concept2_virtual_row and not try_unverified_sport)
+            ):
                 continue
             if not dry_run and not saved:
                 ledger.ensure(activity_id, now)
-            if state != "verified" and not try_unverified_sport and (
+            if state != "verified" and not (try_unverified_sport or concept2_virtual_row) and (
                 item.get("type") in UNVERIFIED_TRAINING_HUB_TYPES
                 or re.search(r"(?:row|ski)\s*erg", str(item.get("device_name", "")), re.IGNORECASE)
             ):
