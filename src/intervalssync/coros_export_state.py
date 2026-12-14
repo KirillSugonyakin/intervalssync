@@ -6,6 +6,9 @@ from pathlib import Path
 from uuid import uuid4
 
 
+TERMINAL_IMPORT_HOLD = 2**62
+
+
 class DeliveryLedger:
     def __init__(self, path: Path, account: str, *, read_only: bool = False):
         self.path = Path(path)
@@ -68,7 +71,10 @@ class DeliveryLedger:
                 (self.account, activity_id, now, now),
             )
 
-    def claim(self, activity_id, now, *, day, start, duration, digest, provider_id, trace=None):
+    def claim(
+        self, activity_id, now, *, day, start, duration, digest, provider_id, trace=None,
+        held_reason=None, approved_sport_pilot=False, rejected_digest=None,
+    ):
         """One process can enter registration for a source/FIT at a time."""
         token = uuid4().hex
         try:
@@ -76,17 +82,28 @@ class DeliveryLedger:
                 cursor = self.connection.execute(
                     """update coros_activity_exports
                        set state='staging', attempt_count=attempt_count+1,
-                           claim_token=?, next_attempt_at=?,
+                           claim_token=?, next_attempt_at=?, job_id=NULL,
                            local_day=?, start_time=?, duration_seconds=?, fit_sha256=?, trace_sha256=?, provider_id=?
-                       where account=? and activity_id=? and next_attempt_at<=?
-                         and state in ('pending','retry','staging')
+                       where account=? and activity_id=? and (
+                           (? is null and ? is null and next_attempt_at<=?
+                            and state in ('pending','retry','staging'))
+                           or (? is null and state='held' and reason=?
+                               and reason not in ('coros_import_failed','coros_import_failed_final')
+                               and (next_attempt_at<=? or (? and reason='coros_sport_unverified')))
+                           or (state='held' and reason='coros_import_failed' and fit_sha256=?
+                               and fit_sha256<>? and job_id is not null
+                               and (next_attempt_at<=? or next_attempt_at=?))
+                         )
                          and not exists (
                            select 1 from coros_activity_exports other
                            where other.account=? and other.activity_id<>?
                              and other.state in ('staging','submitting','accepted','verified')
                              and other.start_time between ? and ?
                          )""",
-                    (token, now + 300, day, start, duration, digest, trace, provider_id, self.account, activity_id, now,
+                    (token, now + 300, day, start, duration, digest, trace, provider_id,
+                     self.account, activity_id, rejected_digest, held_reason, now,
+                     rejected_digest, held_reason, now, approved_sport_pilot,
+                     rejected_digest, digest, now, TERMINAL_IMPORT_HOLD,
                      self.account, activity_id, start - 300, start + 300),
                 )
                 return token if cursor.rowcount == 1 else None
@@ -104,7 +121,7 @@ class DeliveryLedger:
             return cursor.rowcount == 1
 
     def update(self, activity_id, state, now, *, reason=None, job=None, label=None, digest=None, provider_id=None, trace=None,
-               day=None, start=None, token=None, expected):
+               day=None, start=None, token=None, matching_claim=False, expected):
         try:
             with self.connection:
                 cursor = self.connection.execute(
@@ -115,9 +132,9 @@ class DeliveryLedger:
                          provider_id=coalesce(?,provider_id),
                          local_day=coalesce(?,local_day), start_time=coalesce(?,start_time)
                        where account=? and activity_id=? and state=?
-                         and (? is null or claim_token=?)""",
+                         and ((not ? and ? is null) or claim_token is ?)""",
                     (state, now, reason, job, label, digest, trace, provider_id, day, start,
-                     self.account, activity_id, expected, token, token),
+                     self.account, activity_id, expected, matching_claim, token, token),
                 )
                 return cursor.rowcount == 1
         except sqlite3.IntegrityError:

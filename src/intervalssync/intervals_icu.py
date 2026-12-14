@@ -81,9 +81,17 @@ def fetch_completed_activity(api_key, activity_id, *, http) -> dict:
 
 
 def download_original_fit(api_key, activity_id, *, http) -> bytes:
+    return _download_fit(api_key, activity_id, http=http, endpoint="/file")
+
+
+def download_generated_fit(api_key, activity_id, *, http) -> bytes:
+    return _download_fit(api_key, activity_id, http=http, endpoint="/fit-file")
+
+
+def _download_fit(api_key, activity_id, *, http, endpoint) -> bytes:
     body = bytearray()
     with http.get(
-        _activity_path(activity_id) + "/file",
+        _activity_path(activity_id) + endpoint,
         auth=("API_KEY", api_key),
         allow_redirects=False,
         timeout=(5, 30),

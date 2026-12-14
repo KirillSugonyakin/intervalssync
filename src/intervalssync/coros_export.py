@@ -10,7 +10,8 @@ import requests
 
 from . import intervals_icu
 from .coros import CorosError, ImportObservation, ImportStatus
-from .coros_fingerprint import FitIdentity
+from .coros_export_state import TERMINAL_IMPORT_HOLD
+from .coros_fingerprint import FitIdentity, read_fit_messages
 from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
 
 
@@ -34,6 +35,22 @@ class IntervalsActivities:
 
     def original_fit(self, activity_id):
         return intervals_icu.download_original_fit(self.api_key, activity_id, http=self.http)
+
+
+    def generated_fit(self, activity_id):
+        return intervals_icu.download_generated_fit(self.api_key, activity_id, http=self.http)
+
+
+def _is_concept2_virtual_row(item):
+    return (
+        item.get("type") == "VirtualRow"
+        and str(item.get("source") or "").strip().casefold() == "concept2"
+    )
+
+
+def _rowing_session(fit):
+    sessions = (read_fit_messages(fit) or {}).get("session_mesgs", ())
+    return sessions[0] if len(sessions) == 1 else {}
 
 
 def _activity_time(row):
@@ -103,9 +120,12 @@ def export_coros_activities(
             windows[day] = coros.list_activities(day - timedelta(days=1), day + timedelta(days=1))
         return windows[day]
 
-    def identity_matches(remote_activity, digest, trace):
+    def identity_matches(remote_activity, digest, trace, *, alternative=None):
         observed = coros.fit_identity(remote_activity)
-        return observed is not None and observed.matches(digest, trace)
+        return observed is not None and (
+            observed.matches(digest, trace)
+            or (alternative is not None and observed.matches(alternative.sha256, alternative.trace_sha256))
+        )
 
     queued = {item["activity_id"]: item for item in ledger.due(now)}
     discovered = sorted(activities, key=lambda key: str(activities[key].get("start_date", "")))
@@ -121,10 +141,22 @@ def export_coros_activities(
         saved = ledger.get(activity_id)
         state = saved["state"] if saved else "pending"
         owned_token = None
+        reconsider_rejection = (
+            state == "held" and saved["reason"] == "coros_import_failed"
+            and bool(saved["job_id"] and saved["fit_sha256"])
+            and _is_concept2_virtual_row(activities.get(activity_id, {}))
+        )
 
         def record(new_state, when=now, **fields):
             return not dry_run and ledger.update(
-                activity_id, new_state, when, expected=state, token=owned_token, **fields
+                activity_id, new_state, when, expected=state,
+                token=owned_token or (saved["claim_token"] if saved else None),
+                matching_claim=saved is not None or owned_token is not None, **fields,
+            )
+
+        def defer_source(reason):
+            return record(
+                "held", now + 3600, reason="coros_import_failed" if reconsider_rejection else reason,
             )
 
         try:
@@ -134,6 +166,7 @@ def export_coros_activities(
             if (
                 saved and state != "verified" and saved["next_attempt_at"] > now
                 and not approved_sport_pilot
+                and not (reconsider_rejection and saved["next_attempt_at"] == TERMINAL_IMPORT_HOLD)
             ):
                 summary["pending"] += 1
                 continue
@@ -154,8 +187,10 @@ def export_coros_activities(
                         summary["verified"] += 1
                     continue
                 if observation.status is ImportStatus.FAILED:
-                    record("held", 2**62, reason="coros_import_failed")
-                    summary["failed"] += 1
+                    if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed"):
+                        summary["failed"] += 1
+                    else:
+                        summary["pending"] += 1
                 else:
                     record(state, now + _delay(saved), reason="coros_outcome_pending")
                     summary["pending"] += 1
@@ -172,10 +207,7 @@ def export_coros_activities(
                 summary["skipped"] += 1
                 continue
             start, day, offset = _activity_time(item)
-            concept2_virtual_row = (
-                item.get("type") == "VirtualRow"
-                and str(item.get("source") or "").strip().casefold() == "concept2"
-            )
+            concept2_virtual_row = _is_concept2_virtual_row(item)
             if not oldest <= day <= newest:
                 if activity_id not in queued:
                     continue
@@ -184,7 +216,7 @@ def export_coros_activities(
                     if saved and not dry_run:
                         ledger.update(
                             activity_id, state, now + 3600, reason=saved["reason"],
-                            token=saved["claim_token"], expected=state,
+                            token=saved["claim_token"], matching_claim=True, expected=state,
                         )
                     summary["skipped"] += 1
                     continue
@@ -214,21 +246,43 @@ def export_coros_activities(
             if summary["selected"] >= limit:
                 continue
             if item.get("file_type") != "fit":
-                record("held", now + 3600, reason="original_fit_unavailable")
+                defer_source("original_fit_unavailable")
                 summary["source_missing"] += 1
                 continue
             fit = intervals.original_fit(activity_id)
             summary["downloaded"] += 1
             if classify_origin(item, fit) is not OriginDecision.ELIGIBLE:
-                record("held", now + 3600, reason="activity_origin_ineligible")
+                defer_source("activity_origin_ineligible")
                 summary["skipped"] += 1
                 continue
-            identity = FitIdentity.from_fit(fit)
+            identity = original_identity = FitIdentity.from_fit(fit)
+            if reconsider_rejection and saved["fit_sha256"] != identity.sha256:
+                record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed_final")
+                summary["skipped"] += 1
+                continue
+            if concept2_virtual_row:
+                original_session = _rowing_session(fit)
+                fit = intervals.generated_fit(activity_id)
+                session = _rowing_session(fit)
+                if (
+                    session.get("sport") != "rowing" or session.get("sub_sport") != "indoor_rowing"
+                    or not original_session.get("start_time")
+                    or session.get("start_time") != original_session["start_time"]
+                ):
+                    raise CorosError("coros_generated_rowing_invalid")
+                identity = FitIdentity.from_fit(fit)
+                if reconsider_rejection and saved["fit_sha256"] == identity.sha256:
+                    record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed_final")
+                    summary["skipped"] += 1
+                    continue
             if close:
                 # Time and duration alone cannot safely establish an identity.
                 if (
                     len(close) == 1 and close[0].local_day == day
-                    and identity_matches(close[0], identity.sha256, identity.trace_sha256)
+                    and identity_matches(
+                        close[0], identity.sha256, identity.trace_sha256,
+                        alternative=original_identity if concept2_virtual_row else None,
+                    )
                 ):
                     if dry_run or record(
                         "verified", label=close[0].label, digest=identity.sha256, trace=identity.trace_sha256,
@@ -236,20 +290,19 @@ def export_coros_activities(
                     ):
                         summary["linked"] += 1
                         continue
-                record("held", now + 3600, reason="possible_destination_duplicate")
+                defer_source("possible_destination_duplicate")
                 summary["conflicted"] += 1
                 continue
             summary["selected"] += 1
             if dry_run:
                 continue
-            if state == "held":
-                if not record("pending"):
-                    continue
-                state = "pending"
             owned_token = ledger.claim(
                 activity_id, now, day=day.isoformat(), start=start,
                 duration=duration, digest=identity.sha256, trace=identity.trace_sha256,
                 provider_id=_provider_id(item),
+                held_reason=saved["reason"] if state == "held" else None,
+                approved_sport_pilot=approved_sport_pilot,
+                rejected_digest=saved["fit_sha256"] if reconsider_rejection else None,
             )
             if not owned_token:
                 if state in ("pending", "retry"):
@@ -282,7 +335,8 @@ def export_coros_activities(
             else:
                 next_state = state
             if code != "coros_claim_lost" and not dry_run and ledger.get(activity_id) is not None:
-                record(next_state, now + _delay(saved, error), reason=code)
+                reason = "coros_import_failed" if reconsider_rejection and state == "held" else code
+                record(next_state, now + _delay(saved, error), reason=reason)
             summary["failed"] += 1
             failure_code = code
             if code in ("coros_rate_limited", "coros_registration_rate_limited") and not dry_run:
