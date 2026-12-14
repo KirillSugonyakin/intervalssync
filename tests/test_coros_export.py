@@ -361,7 +361,7 @@ def test_concept2_virtual_row_outside_window_stays_held(database, concept2_expor
         assert ledger.update("i1", "held", 0, expected="pending", reason="coros_sport_unverified")
         report = export_coros_activities(intervals, destination, ledger, oldest=next_day, newest=next_day)
         assert report["uploaded"] == 0
-        assert ledger.get("i1")["next_attempt_at"] == 0
+        assert ledger.get("i1")["next_attempt_at"] > 0
     intervals.original_fit.assert_not_called()
     destination.submit_fit.assert_not_called()
 
@@ -395,4 +395,32 @@ def test_existing_concept2_virtual_row_is_linked_without_registering(database, c
         report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
         assert report["linked"] == 1
         assert ledger.get("i1")["state"] == "verified"
+    destination.submit_fit.assert_not_called()
+
+
+def test_expired_concept2_holds_yield_to_pending_verification(database, concept2_export):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = concept2_export
+    intervals.discover.return_value = []
+    destination.import_status.return_value = ImportObservation(ImportStatus.COMPLETE, "label-1")
+    destination.list_activities.return_value = [CorosActivity("label-1", START, 1200, local_day=DAY)]
+    next_day = date(2026, 12, 10)
+    with DeliveryLedger(database, "eu:1") as ledger:
+        for index in range(1, 101):
+            activity_id = f"i{index}"
+            ledger.ensure(activity_id, 0)
+            assert ledger.update(
+                activity_id, "held", 0, expected="pending", reason="coros_sport_unverified",
+            )
+        ledger.ensure("i101", 1)
+        assert ledger.update(
+            "i101", "accepted", 1, expected="pending", job="job-1", day=DAY.isoformat(), start=START,
+        )
+        export_coros_activities(intervals, destination, ledger, oldest=next_day, newest=next_day)
+        report = export_coros_activities(intervals, destination, ledger, oldest=next_day, newest=next_day)
+        assert report["verified"] == 1
+        assert ledger.get("i101")["state"] == "verified"
+    intervals.original_fit.assert_not_called()
     destination.submit_fit.assert_not_called()
