@@ -316,9 +316,16 @@ def concept2_export():
 
     intervals, destination = source()
     row = ACTIVITY | {"type": "VirtualRow", "source": "CONCEPT2", "device_name": "Concept2"}
-    encoder = Encoder()
-    encoder.on_mesg(Profile["mesg_num"]["FILE_ID"], {"manufacturer": "concept2", "type": "activity"})
-    intervals.original_fit.return_value = bytes(encoder.close())
+    def fit(manufacturer, sport):
+        encoder = Encoder()
+        encoder.on_mesg(Profile["mesg_num"]["FILE_ID"], {"manufacturer": manufacturer, "type": "activity"})
+        encoder.on_mesg(Profile["mesg_num"]["SESSION"], {
+            "sport": sport, "sub_sport": "indoor_rowing", "start_time": 1134122400,
+        })
+        return bytes(encoder.close())
+
+    intervals.original_fit.return_value = fit("concept2", "fitness_equipment")
+    intervals.generated_fit.return_value = fit("development", "rowing")
     intervals.discover.return_value = [row]
     intervals.get.return_value = row
     return intervals, destination
@@ -346,7 +353,7 @@ def test_concept2_virtual_row_registers_once_and_verifies(database, concept2_exp
         assert report["verified"] == 1
         assert ledger.get("i1")["state"] == "verified"
     destination.submit_fit.assert_called_once()
-    assert destination.submit_fit.call_args.args[0] == intervals.original_fit.return_value
+    assert destination.submit_fit.call_args.args[0] == intervals.generated_fit.return_value
 
 
 @pytest.mark.parametrize(("state", "reason"), [
@@ -391,13 +398,16 @@ def test_other_erg_activities_still_require_a_pilot(database, concept2_export, o
     destination.submit_fit.assert_not_called()
 
 
-def test_existing_concept2_virtual_row_is_linked_without_registering(database, concept2_export):
+@pytest.mark.parametrize("recorded_version", ["generated_fit", "original_fit"])
+def test_existing_concept2_virtual_row_is_linked_without_registering(
+    database, concept2_export, recorded_version,
+):
     from intervalssync.coros_export import export_coros_activities
     from intervalssync.coros_export_state import DeliveryLedger
 
     intervals, destination = concept2_export
     destination.list_activities.return_value = [CorosActivity("label-1", START, 1200, local_day=DAY)]
-    destination.fit_identity.return_value = FitIdentity.from_fit(intervals.original_fit.return_value)
+    destination.fit_identity.return_value = FitIdentity.from_fit(getattr(intervals, recorded_version).return_value)
     with DeliveryLedger(database, "eu:1") as ledger:
         report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
         assert report["linked"] == 1
@@ -431,3 +441,120 @@ def test_expired_concept2_holds_yield_to_pending_verification(database, concept2
         assert ledger.get("i101")["state"] == "verified"
     intervals.original_fit.assert_not_called()
     destination.submit_fit.assert_not_called()
+
+@pytest.mark.parametrize("reject_generated", [False, True])
+def test_concept2_replaces_only_a_rejected_original(database, concept2_export, reject_generated):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = concept2_export
+    old_fit = intervals.generated_fit.return_value if reject_generated else intervals.original_fit.return_value
+    old_identity = FitIdentity.from_fit(old_fit)
+
+    def verify_job_cleared(*_, before_register, **__):
+        before_register()
+        assert ledger.get("i1")["job_id"] is None
+        return "job-2"
+
+    destination.submit_fit.side_effect = verify_job_cleared
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 0)
+        assert ledger.update(
+            "i1", "held", 2**62, expected="pending", reason="coros_import_failed",
+            job="job-1", digest=old_identity.sha256, start=START, day=DAY.isoformat(),
+        )
+        report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        if reject_generated:
+            assert report["uploaded"] == 0
+            assert ledger.get("i1")["state"] == "held"
+            destination.submit_fit.assert_not_called()
+        else:
+            assert report["uploaded"] == 1
+            saved = ledger.get("i1")
+            assert saved["job_id"] == "job-2"
+            assert saved["fit_sha256"] == FitIdentity.from_fit(intervals.generated_fit.return_value).sha256
+            destination.submit_fit.assert_called_once()
+
+
+def test_concept2_generated_fit_must_identify_indoor_rowing(database, concept2_export):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = concept2_export
+    intervals.generated_fit.return_value = intervals.original_fit.return_value
+    with DeliveryLedger(database, "eu:1") as ledger:
+        report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        assert report["failed"] == 1
+        assert report["code"] == "coros_generated_rowing_invalid"
+    destination.submit_fit.assert_not_called()
+
+def test_concept2_replacement_keeps_rejection_when_a_nearby_record_conflicts(database, concept2_export):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = concept2_export
+    destination.list_activities.return_value = [CorosActivity("nearby", START, 1200, local_day=DAY)]
+    destination.fit_identity.return_value = FitIdentity("different", None)
+    old_identity = FitIdentity.from_fit(intervals.original_fit.return_value)
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 0)
+        assert ledger.update(
+            "i1", "held", 2**62, expected="pending", reason="coros_import_failed",
+            job="job-1", digest=old_identity.sha256, start=START, day=DAY.isoformat(),
+        )
+        report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        assert report["conflicted"] == 1
+        saved = ledger.get("i1")
+        assert saved["reason"] == "coros_import_failed"
+        assert saved["fit_sha256"] == old_identity.sha256
+        assert saved["job_id"] == "job-1"
+    destination.submit_fit.assert_not_called()
+
+
+def test_replacement_claim_requires_a_due_and_unchanged_rejection(database):
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 0)
+        claim = dict(day=DAY.isoformat(), start=START, duration=1200, digest="new", provider_id=None)
+        assert not ledger.claim("i1", 20, rejected_digest="old", **claim)
+        assert ledger.update(
+            "i1", "held", 30, expected="pending", reason="coros_import_failed",
+            job="job-1", digest="old",
+        )
+        assert not ledger.claim("i1", 20, rejected_digest="old", **claim)
+        assert not ledger.claim("i1", 30, rejected_digest="other", **claim)
+        assert not ledger.claim("i1", 30, rejected_digest="old", **(claim | {"digest": "old"}))
+        assert ledger.claim("i1", 30, rejected_digest="old", **claim)
+
+def test_late_rejection_does_not_change_the_replacement_job(database, concept2_export):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger
+
+    intervals, destination = concept2_export
+    old_digest = FitIdentity.from_fit(intervals.original_fit.return_value).sha256
+    new_digest = FitIdentity.from_fit(intervals.generated_fit.return_value).sha256
+    claim = dict(day=DAY.isoformat(), start=START, duration=1200, provider_id=None)
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 0)
+        old_claim = ledger.claim("i1", 0, digest=old_digest, **claim)
+        assert ledger.begin_registration("i1", old_claim, 0)
+        assert ledger.update("i1", "accepted", 0, expected="submitting", job="job-1", token=old_claim)
+
+        def late_rejection(job):
+            assert job == "job-1"
+            assert ledger.update(
+                "i1", "held", 2**62, expected="accepted", reason="coros_import_failed", token=old_claim,
+            )
+            replacement = ledger.claim("i1", 1, digest=new_digest, rejected_digest=old_digest, **claim)
+            assert ledger.begin_registration("i1", replacement, 1)
+            assert ledger.update(
+                "i1", "accepted", 1, expected="submitting", job="job-2", token=replacement,
+            )
+            return ImportObservation(ImportStatus.FAILED)
+
+        destination.import_status.side_effect = late_rejection
+        report = export_coros_activities(intervals, destination, ledger, oldest=DAY, newest=DAY)
+        assert report["failed"] == 0
+        assert ledger.get("i1")["state"] == "accepted"
+        assert ledger.get("i1")["job_id"] == "job-2"

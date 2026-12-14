@@ -17,14 +17,18 @@ def test_activity_discovery_uses_selected_fields_and_inclusive_local_dates():
     assert http.get.call_args.kwargs["params"]["newest"] == "2026-12-10"
 
 
-def test_original_fit_is_unwrapped_without_rewriting():
+@pytest.mark.parametrize(("download", "endpoint"), [
+    (intervals_icu.download_original_fit, "file"),
+    (intervals_icu.download_generated_fit, "fit-file"),
+])
+def test_fit_download_is_unwrapped_without_rewriting(download, endpoint):
     fit = bytes([12, 16, 0, 0, 3, 0, 0, 0]) + b".FITabc\x00\x00"
     http = MagicMock()
     response = http.get.return_value.__enter__.return_value
     response.status_code = 200
     response.iter_content.return_value = [gzip.compress(fit)]
-    assert intervals_icu.download_original_fit("fake", "i1", http=http) == fit
-    assert http.get.call_args.args[0].endswith("/activity/i1/file")
+    assert download("fake", "i1", http=http) == fit
+    assert http.get.call_args.args[0].endswith(f"/activity/i1/{endpoint}")
 
 
 @pytest.mark.parametrize(("metadata", "creator", "expected"), [
