@@ -5,14 +5,16 @@ import os
 import sqlite3
 import stat
 import tempfile
+import time
 import warnings
+from contextlib import contextmanager
 from datetime import date
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 
 import requests
 
-from ..coros import REGIONS, CorosClient, CorosError
+from ..coros import REGIONS, CorosClient, CorosError, coros_refresh_cookies
 from ..coros_export import IntervalsActivities, export_coros_activities
 from ..coros_export_state import DeliveryLedger
 from .env import parse_dotenv
@@ -34,6 +36,11 @@ def _load_session(path: Path):
         for key in ("region", "token", "account_id")
     ):
         raise CorosError("coros_session_invalid")
+    if "refresh_cookies" in value and (
+        not isinstance(value["refresh_cookies"], dict)
+        or type(value.get("issued_at")) is not int or value["issued_at"] < 0
+    ):
+        raise CorosError("coros_session_invalid")
     return value
 
 
@@ -43,16 +50,115 @@ def _session_file(path: Path):
 
 
 def _save_session(path: Path, value: dict):
+    payload = json.dumps(value).encode("utf-8")
+    if len(payload) > 8192:
+        raise CorosError("coros_session_invalid")
     fd, filename = tempfile.mkstemp(prefix=".coros-session-", dir=path.parent)
     temporary = Path(filename)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _session_lock(path: Path):
+    # The relay runs on Linux. Keep manual authorization portable.
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "rb") as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or metadata.st_uid != os.getuid():
+            raise CorosError("coros_session_permissions")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _client(http, session):
+    return CorosClient(http, **{key: session[key] for key in ("region", "account_id", "token")})
+
+
+def _pending_session_path(path):
+    return path.with_name(path.name + ".pending")
+
+
+def _finish_rotation(http, path, replacement):
+    pending_path = _pending_session_path(path)
+    renewed = _client(http, replacement)
+    try:
+        renewed.check_session()
+    except CorosError as exc:
+        if exc.code in ("coros_account_mismatch", "coros_reauthorization_required"):
+            pending_path.unlink(missing_ok=True)
+        raise
+    _save_session(path, replacement)
+    pending_path.unlink(missing_ok=True)
+    return renewed
+
+
+def _save_rotated_session(http, path, session, credentials, now):
+    token, cookies = credentials
+    replacement = session | {"token": token, "refresh_cookies": cookies, "issued_at": now}
+    _save_session(_pending_session_path(path), replacement)
+    return _finish_rotation(http, path, replacement)
+
+
+def _refresh_export_session(http, path, *, now, ledger=None):
+    with _session_lock(path):
+        session = _load_session(path)
+        if ledger is not None and ledger.throttled(now):
+            return _client(http, session)
+        try:
+            return _refresh_locked_session(http, path, session, now)
+        except CorosError as exc:
+            if ledger is not None and exc.code == "coros_rate_limited":
+                ledger.defer_account(now + max(60, exc.retry_after))
+            raise
+
+
+def _refresh_locked_session(http, path, session, now):
+    pending_path = _pending_session_path(path)
+    try:
+        replacement = _load_session(pending_path)
+    except FileNotFoundError:
+        replacement = None
+    if replacement is not None:
+        if (replacement["region"], replacement["account_id"]) != (session["region"], session["account_id"]):
+            raise CorosError("coros_account_mismatch")
+        return _finish_rotation(http, path, replacement)
+
+    client = _client(http, session)
+    cookies = session.get("refresh_cookies")
+    if not cookies:
+        return client
+
+    current_valid = False
+    try:
+        client.check_session()
+        current_valid = True
+    except CorosError as exc:
+        if exc.code != "coros_reauthorization_required":
+            raise
+    if current_valid and now - session["issued_at"] < 86400:
+        return client
+
+    try:
+        credentials = client.refresh_session(cookies)
+    except CorosError as exc:
+        if not current_valid or exc.code == "coros_rate_limited":
+            raise
+        return client
+
+    return _save_rotated_session(http, path, session, credentials, now)
 
 
 def _output(ok, **fields):
@@ -61,25 +167,35 @@ def _output(ok, **fields):
 
 def authorize_coros(args):
     try:
-        try:
-            previous = _load_session(args.session_file)
-        except FileNotFoundError:
-            previous = None
-        if previous is not None and previous["region"] != args.region:
-            raise CorosError("coros_account_mismatch")
         with warnings.catch_warnings():
             warnings.simplefilter("error", GetPassWarning)
             token = getpass("Training Hub session token: ").strip()
-        with requests.Session() as http:
+            cookies = None
+            if args.refresh_cookies:
+                header = getpass("Training Hub Remember me Cookie header: ").strip()
+                cookies = coros_refresh_cookies(dict(
+                    part.strip().split("=", 1) for part in header.split(";") if "=" in part
+                ))
+        with _session_lock(args.session_file), requests.Session() as http:
+            try:
+                previous = _load_session(args.session_file)
+            except FileNotFoundError:
+                previous = None
+            if previous is not None and previous["region"] != args.region:
+                raise CorosError("coros_account_mismatch")
             http.trust_env = False
             client = CorosClient(
                 http, region=args.region, token=token,
                 account_id=previous["account_id"] if previous else None,
             )
             client.check_session()
-            _save_session(args.session_file, {
-                "region": args.region, "account_id": client.account_id, "token": token,
-            })
+            session = {"region": args.region, "account_id": client.account_id, "token": token}
+            _pending_session_path(args.session_file).unlink(missing_ok=True)
+            if cookies:
+                credentials = client.refresh_session(cookies)
+                _save_rotated_session(http, args.session_file, session, credentials, int(time.time()))
+            else:
+                _save_session(args.session_file, session)
     except (CorosError, OSError, ValueError, EOFError, GetPassWarning) as exc:
         _output(False, code=getattr(exc, "code", "coros_session_setup_failed"))
         return 2
@@ -110,7 +226,17 @@ def export_coros(args):
             args.db_path, account, read_only=args.dry_run,
         ) as ledger:
             http.trust_env = False
-            client = CorosClient(http, **session)
+            client = _client(http, session)
+            if (
+                os.name != "nt" and os.getenv("COROS_AUTO_REFRESH", "").casefold() == "true"
+                and (session.get("refresh_cookies") or _pending_session_path(args.session_file).exists())
+                and not args.dry_run and not ledger.throttled(int(time.time()))
+            ):
+                client = _refresh_export_session(
+                    http, args.session_file, now=int(time.time()), ledger=ledger,
+                )
+                if (client.region, client.account_id) != (session["region"], session["account_id"]):
+                    raise CorosError("coros_account_mismatch")
             summary = export_coros_activities(
                 IntervalsActivities(http, key), client, ledger, oldest=args.oldest,
                 newest=args.newest, dry_run=args.dry_run, limit=args.limit,
@@ -131,6 +257,9 @@ def add_coros_commands(subparsers):
     auth = subparsers.add_parser("authorize-coros", help="Verify and store a Training Hub session.")
     auth.add_argument("--region", choices=tuple(REGIONS), required=True)
     auth.add_argument("--session-file", type=Path, required=True)
+    auth.add_argument(
+        "--refresh-cookies", action="store_true", help="Prompt for Remember me cookies and verify a token refresh.",
+    )
     auth.set_defaults(func=authorize_coros)
 
     export = subparsers.add_parser("export-coros-activities", help="Export eligible completed FITs to COROS.")
