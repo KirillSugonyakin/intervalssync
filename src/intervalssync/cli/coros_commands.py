@@ -50,11 +50,14 @@ def _session_file(path: Path):
 
 
 def _save_session(path: Path, value: dict):
+    payload = json.dumps(value).encode("utf-8")
+    if len(payload) > 8192:
+        raise CorosError("coros_session_invalid")
     fd, filename = tempfile.mkstemp(prefix=".coros-session-", dir=path.parent)
     temporary = Path(filename)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)

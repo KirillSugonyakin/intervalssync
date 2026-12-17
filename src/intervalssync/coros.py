@@ -130,11 +130,14 @@ class CorosClient:
 
     def refresh_session(self, cookies: dict) -> tuple[str, dict[str, str]]:
         remembered = coros_refresh_cookies(cookies)
-        response = self._request(
-            "POST", self.base + "/account/refresh",
-            failure="coros_session_refresh_failed",
-            headers={"Cookie": "; ".join(f"{key}={value}" for key, value in remembered.items())},
-        )
+        try:
+            response = self._request(
+                "POST", self.base + "/account/refresh",
+                failure="coros_session_refresh_failed",
+                headers={"Cookie": "; ".join(f"{key}={value}" for key, value in remembered.items())},
+            )
+        finally:
+            self._http.cookies.clear()
         try:
             envelope = response.json()
             if envelope["result"] != "0000":
@@ -144,12 +147,13 @@ class CorosClient:
                 raise TypeError
         except (ValueError, KeyError, TypeError):
             raise CorosError("coros_session_refresh_failed") from None
-        rotated = {
-            key: value for key, value in response.cookies.get_dict().items() if value
-        }
-        if not any(key.startswith("acct_ext_") for key in rotated):
-            raise CorosError("coros_session_refresh_failed")
-        return token, coros_refresh_cookies(remembered | rotated)
+        try:
+            rotated = coros_refresh_cookies(response.cookies.get_dict())
+        except CorosError:
+            raise CorosError("coros_session_refresh_failed") from None
+        account_cookies = {key: value for key, value in remembered.items() if key.startswith("acct_uid_")}
+        return token, account_cookies | rotated
+
 
     def check_session(self) -> None:
         self._checked = False

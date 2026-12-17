@@ -80,13 +80,14 @@ def test_coros_refresh_request_rotates_only_the_expected_cookies():
     http.request.return_value.status_code = 200
     http.request.return_value.json.return_value = {"result": "0000", "data": {"accessToken": "new-token"}}
     http.request.return_value.cookies.get_dict.return_value = {
-        "acct_ext_1": "new-cookie", "unrelated": "discard",
+        "acct_ext_2": "new-cookie", "unrelated": "discard",
     }
     client = CorosClient(http, region="eu", token="old-token", account_id="123")
 
     assert client.refresh_session({"acct_uid_1": "123", "acct_ext_1": "old-cookie"}) == (
-        "new-token", {"acct_uid_1": "123", "acct_ext_1": "new-cookie"},
+        "new-token", {"acct_uid_1": "123", "acct_ext_2": "new-cookie"},
     )
+    http.cookies.clear.assert_called_once()
     args, kwargs = http.request.call_args
     assert args == ("POST", "https://teameuapi.coros.com/account/refresh")
     assert kwargs["headers"] == {"Cookie": "acct_uid_1=123; acct_ext_1=old-cookie"}
@@ -127,4 +128,15 @@ def test_coros_refresh_rejects_replacement_for_a_different_account(tmp_path, mon
 
     with pytest.raises(CorosError, match="coros_account_mismatch"):
         coros_commands._refresh_export_session(Mock(), path, now=100 + 86400)
+    assert coros_commands._load_session(path) == original
+
+def test_oversized_session_never_replaces_the_readable_session(tmp_path):
+    from intervalssync.cli import coros_commands
+    from intervalssync.coros import CorosError
+
+    path = tmp_path / "session.json"
+    original = {"region": "eu", "account_id": "123", "token": "old-token"}
+    coros_commands._save_session(path, original)
+    with pytest.raises(CorosError, match="coros_session_invalid"):
+        coros_commands._save_session(path, original | {"refresh_cookies": {"acct_ext_1": "x" * 8192}})
     assert coros_commands._load_session(path) == original
