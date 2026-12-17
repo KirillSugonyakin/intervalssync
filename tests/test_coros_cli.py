@@ -140,3 +140,31 @@ def test_oversized_session_never_replaces_the_readable_session(tmp_path):
     with pytest.raises(CorosError, match="coros_session_invalid"):
         coros_commands._save_session(path, original | {"refresh_cookies": {"acct_ext_1": "x" * 8192}})
     assert coros_commands._load_session(path) == original
+
+def test_interrupted_rotation_retries_account_verification_without_rotating_again(tmp_path, monkeypatch):
+    from intervalssync.cli import coros_commands
+    from intervalssync.coros import CorosError
+
+    path = tmp_path / "session.json"
+    original = {
+        "region": "eu", "account_id": "123", "token": "old-token",
+        "refresh_cookies": {"acct_ext_1": "old-cookie"}, "issued_at": 100,
+    }
+    coros_commands._save_session(path, original)
+    old, interrupted, recovered = Mock(), Mock(), Mock()
+    old.refresh_session.return_value = ("new-token", {"acct_ext_1": "new-cookie"})
+    interrupted.check_session.side_effect = CorosError("coros_read_failed")
+    factory = Mock(side_effect=(old, interrupted, recovered))
+    monkeypatch.setattr(coros_commands, "CorosClient", factory)
+
+    with pytest.raises(CorosError, match="coros_read_failed"):
+        coros_commands._refresh_export_session(Mock(), path, now=100 + 86400)
+    assert coros_commands._load_session(path) == original
+    pending = path.with_name("session.json.pending")
+    assert pending.stat().st_mode & 0o777 == 0o600
+
+    assert coros_commands._refresh_export_session(Mock(), path, now=200 + 86400) is recovered
+    old.refresh_session.assert_called_once()
+    recovered.refresh_session.assert_not_called()
+    assert coros_commands._load_session(path)["token"] == "new-token"
+    assert not pending.exists()

@@ -87,18 +87,44 @@ def _client(http, session):
     return CorosClient(http, **{key: session[key] for key in ("region", "account_id", "token")})
 
 
+def _pending_session_path(path):
+    return path.with_name(path.name + ".pending")
+
+
+def _finish_rotation(http, path, replacement):
+    pending_path = _pending_session_path(path)
+    renewed = _client(http, replacement)
+    try:
+        renewed.check_session()
+    except CorosError as exc:
+        if exc.code in ("coros_account_mismatch", "coros_reauthorization_required"):
+            pending_path.unlink(missing_ok=True)
+        raise
+    _save_session(path, replacement)
+    pending_path.unlink(missing_ok=True)
+    return renewed
+
+
 def _save_rotated_session(http, path, session, credentials, now):
     token, cookies = credentials
     replacement = session | {"token": token, "refresh_cookies": cookies, "issued_at": now}
-    renewed = _client(http, replacement)
-    renewed.check_session()
-    _save_session(path, replacement)
-    return renewed
+    _save_session(_pending_session_path(path), replacement)
+    return _finish_rotation(http, path, replacement)
 
 
 def _refresh_export_session(http, path, *, now):
     with _session_lock(path):
         session = _load_session(path)
+        pending_path = _pending_session_path(path)
+        try:
+            replacement = _load_session(pending_path)
+        except FileNotFoundError:
+            replacement = None
+        if replacement is not None:
+            if (replacement["region"], replacement["account_id"]) != (session["region"], session["account_id"]):
+                raise CorosError("coros_account_mismatch")
+            return _finish_rotation(http, path, replacement)
+
         client = _client(http, session)
         cookies = session.get("refresh_cookies")
         if not cookies:
@@ -153,6 +179,7 @@ def authorize_coros(args):
             )
             client.check_session()
             session = {"region": args.region, "account_id": client.account_id, "token": token}
+            _pending_session_path(args.session_file).unlink(missing_ok=True)
             if cookies:
                 credentials = client.refresh_session(cookies)
                 _save_rotated_session(http, args.session_file, session, credentials, int(time.time()))
@@ -191,7 +218,8 @@ def export_coros(args):
             client = _client(http, session)
             if (
                 os.name != "nt" and os.getenv("COROS_AUTO_REFRESH", "").casefold() == "true"
-                and session.get("refresh_cookies") and not args.dry_run and not ledger.throttled(int(time.time()))
+                and (session.get("refresh_cookies") or _pending_session_path(args.session_file).exists())
+                and not args.dry_run and not ledger.throttled(int(time.time()))
             ):
                 now = int(time.time())
                 try:
