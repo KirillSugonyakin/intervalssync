@@ -88,6 +88,10 @@ class CorosClient:
         self.account_id = account_id
         self._checked = False
 
+    @property
+    def session_checked(self) -> bool:
+        return self._checked
+
     def _request(self, method, url, *, failure, **kwargs):
         try:
             response = self._http.request(

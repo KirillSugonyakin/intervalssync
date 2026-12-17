@@ -61,6 +61,12 @@ def _save_session(path: Path, value: dict):
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -155,7 +161,7 @@ def _finish_login(http, path, replacement):
     try:
         return _finish_rotation(http, path, replacement)
     except CorosError as exc:
-        if exc.code == "coros_read_failed":
+        if exc.code in ("coros_read_failed", "coros_account_invalid"):
             raise CorosError("coros_login_failed") from None
         if exc.code == "coros_rate_limited":
             raise CorosError("coros_login_rate_limited", retry_after=exc.retry_after) from None
@@ -300,6 +306,7 @@ def export_coros(args):
                 newest=args.newest, dry_run=args.dry_run, limit=args.limit,
                 types=tuple(args.type or ()), providers=tuple(args.provider or ()),
                 activity_id=args.activity_id, try_unverified_sport=args.try_unverified_sport,
+                session_checked=client.session_checked,
             )
     except (CorosError, OSError, ValueError, requests.RequestException, sqlite3.Error) as exc:
         code = getattr(exc, "code", "coros_export_failed")
