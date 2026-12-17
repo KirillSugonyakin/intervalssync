@@ -168,3 +168,126 @@ def test_interrupted_rotation_retries_account_verification_without_rotating_agai
     recovered.refresh_session.assert_not_called()
     assert coros_commands._load_session(path)["token"] == "new-token"
     assert not pending.exists()
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_password_login_is_attempted_only_after_coros_session_is_rejected(tmp_path, monkeypatch, authorized):
+    from intervalssync.cli import coros_commands
+    from intervalssync.coros import CorosError
+
+    session_path = tmp_path / "session.json"
+    secret = tmp_path / "coros-login.json"
+    secret.write_text('{"email":"rower@example.test","password":"fixture-password"}')
+    secret.chmod(0o600)
+    original = {"region": "eu", "account_id": "123", "token": "old-token"}
+    coros_commands._save_session(session_path, original)
+    old, renewed = Mock(), Mock()
+    if not authorized:
+        old.check_session.side_effect = CorosError("coros_reauthorization_required")
+    old.password_login.return_value = "new-token"
+    factory = Mock(side_effect=(old, renewed))
+    monkeypatch.setattr(coros_commands, "CorosClient", factory)
+
+    client = coros_commands._refresh_export_session(
+        Mock(), session_path, now=100, login_secret=secret,
+    )
+    if authorized:
+        assert client is old
+        old.password_login.assert_not_called()
+        assert coros_commands._load_session(session_path) == original
+    else:
+        assert client is renewed
+        old.password_login.assert_called_once_with("rower@example.test", "fixture-password")
+        renewed.check_session.assert_called_once()
+        assert factory.call_args.kwargs == original | {"token": "new-token"}
+        assert coros_commands._load_session(session_path) == original | {"token": "new-token"}
+    assert "fixture-password" not in session_path.read_text()
+
+
+def test_coros_password_login_uses_training_hub_format_without_reusing_old_token():
+    import hashlib
+    import bcrypt
+    from intervalssync.coros import CorosClient
+
+    http = Mock()
+    http.request.return_value.status_code = 200
+    http.request.return_value.json.return_value = {"result": "0000", "data": {"accessToken": "new-token"}}
+    client = CorosClient(http, region="eu", token="old-token", account_id="123")
+
+    assert client.password_login("rower@example.test", "fixture-password") == "new-token"
+    args, kwargs = http.request.call_args
+    assert args == ("POST", "https://teameuapi.coros.com/account/login")
+    payload = kwargs["json"]
+    assert payload["account"] == "rower@example.test"
+    assert payload["accountType"] == 2
+    assert payload["p1"].startswith(payload["p2"])
+    digest = hashlib.md5(b"fixture-password", usedforsecurity=False).hexdigest().encode("ascii")
+    assert bcrypt.checkpw(digest, payload["p1"].encode("ascii"))
+    assert "old-token" not in str(kwargs)
+    assert "fixture-password" not in str(kwargs)
+    assert kwargs["allow_redirects"] is False
+
+@pytest.mark.parametrize("failure", ["coros_reauthorization_required", "coros_rate_limited"])
+def test_failed_password_login_leaves_existing_session_and_reports_failure(tmp_path, monkeypatch, failure):
+    from intervalssync.cli import coros_commands
+    from intervalssync.coros import CorosError
+
+    session_path = tmp_path / "session.json"
+    secret = tmp_path / "coros-login.json"
+    secret.write_text('{"email":"rower@example.test","password":"fixture-password"}')
+    secret.chmod(0o600)
+    original = {"region": "eu", "account_id": "123", "token": "old-token"}
+    coros_commands._save_session(session_path, original)
+    old = Mock()
+    old.check_session.side_effect = CorosError("coros_reauthorization_required")
+    old.password_login.side_effect = CorosError(failure, retry_after=120)
+    monkeypatch.setattr(coros_commands, "CorosClient", Mock(return_value=old))
+    ledger = Mock()
+    ledger.throttled.return_value = False
+
+    reported = "coros_login_rate_limited" if failure == "coros_rate_limited" else failure
+    with pytest.raises(CorosError, match=reported):
+        coros_commands._refresh_export_session(
+            Mock(), session_path, now=100, ledger=ledger, login_secret=secret,
+        )
+    old.password_login.assert_called_once()
+    assert coros_commands._load_session(session_path) == original
+    if failure == "coros_rate_limited":
+        ledger.defer_account.assert_called_once_with(220)
+    else:
+        ledger.defer_account.assert_not_called()
+
+
+def test_password_login_does_not_save_a_different_account(tmp_path, monkeypatch):
+    from intervalssync.cli import coros_commands
+    from intervalssync.coros import CorosError
+
+    session_path = tmp_path / "session.json"
+    secret = tmp_path / "coros-login.json"
+    secret.write_text('{"email":"rower@example.test","password":"fixture-password"}')
+    secret.chmod(0o600)
+    original = {"region": "eu", "account_id": "123", "token": "old-token"}
+    coros_commands._save_session(session_path, original)
+    old, wrong = Mock(), Mock()
+    old.check_session.side_effect = CorosError("coros_reauthorization_required")
+    old.password_login.return_value = "wrong-token"
+    wrong.check_session.side_effect = CorosError("coros_account_mismatch")
+    monkeypatch.setattr(coros_commands, "CorosClient", Mock(side_effect=(old, wrong)))
+
+    with pytest.raises(CorosError, match="coros_account_mismatch"):
+        coros_commands._refresh_export_session(Mock(), session_path, now=100, login_secret=secret)
+    assert coros_commands._load_session(session_path) == original
+    assert not session_path.with_name("session.json.pending").exists()
+
+
+def test_coros_login_keeps_the_server_rate_limit():
+    from intervalssync.coros import CorosClient, CorosError
+
+    http = Mock()
+    http.request.return_value.status_code = 429
+    http.request.return_value.headers = {"Retry-After": "100"}
+    client = CorosClient(http, region="eu", token="old-token", account_id="123")
+
+    with pytest.raises(CorosError, match="coros_rate_limited") as error:
+        client.password_login("rower@example.test", "fixture-password")
+    assert error.value.retry_after == 100
+    assert "AccessToken" not in http.request.call_args.kwargs.get("headers", {})
