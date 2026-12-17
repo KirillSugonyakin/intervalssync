@@ -112,42 +112,53 @@ def _save_rotated_session(http, path, session, credentials, now):
     return _finish_rotation(http, path, replacement)
 
 
-def _refresh_export_session(http, path, *, now):
+def _refresh_export_session(http, path, *, now, ledger=None):
     with _session_lock(path):
         session = _load_session(path)
-        pending_path = _pending_session_path(path)
+        if ledger is not None and ledger.throttled(now):
+            return _client(http, session)
         try:
-            replacement = _load_session(pending_path)
-        except FileNotFoundError:
-            replacement = None
-        if replacement is not None:
-            if (replacement["region"], replacement["account_id"]) != (session["region"], session["account_id"]):
-                raise CorosError("coros_account_mismatch")
-            return _finish_rotation(http, path, replacement)
-
-        client = _client(http, session)
-        cookies = session.get("refresh_cookies")
-        if not cookies:
-            return client
-
-        current_valid = False
-        try:
-            client.check_session()
-            current_valid = True
+            return _refresh_locked_session(http, path, session, now)
         except CorosError as exc:
-            if exc.code != "coros_reauthorization_required":
-                raise
-        if current_valid and now - session["issued_at"] < 86400:
-            return client
+            if ledger is not None and exc.code == "coros_rate_limited":
+                ledger.defer_account(now + max(60, exc.retry_after))
+            raise
 
-        try:
-            credentials = client.refresh_session(cookies)
-        except CorosError as exc:
-            if not current_valid or exc.code == "coros_rate_limited":
-                raise
-            return client
 
-        return _save_rotated_session(http, path, session, credentials, now)
+def _refresh_locked_session(http, path, session, now):
+    pending_path = _pending_session_path(path)
+    try:
+        replacement = _load_session(pending_path)
+    except FileNotFoundError:
+        replacement = None
+    if replacement is not None:
+        if (replacement["region"], replacement["account_id"]) != (session["region"], session["account_id"]):
+            raise CorosError("coros_account_mismatch")
+        return _finish_rotation(http, path, replacement)
+
+    client = _client(http, session)
+    cookies = session.get("refresh_cookies")
+    if not cookies:
+        return client
+
+    current_valid = False
+    try:
+        client.check_session()
+        current_valid = True
+    except CorosError as exc:
+        if exc.code != "coros_reauthorization_required":
+            raise
+    if current_valid and now - session["issued_at"] < 86400:
+        return client
+
+    try:
+        credentials = client.refresh_session(cookies)
+    except CorosError as exc:
+        if not current_valid or exc.code == "coros_rate_limited":
+            raise
+        return client
+
+    return _save_rotated_session(http, path, session, credentials, now)
 
 
 def _output(ok, **fields):
@@ -221,13 +232,9 @@ def export_coros(args):
                 and (session.get("refresh_cookies") or _pending_session_path(args.session_file).exists())
                 and not args.dry_run and not ledger.throttled(int(time.time()))
             ):
-                now = int(time.time())
-                try:
-                    client = _refresh_export_session(http, args.session_file, now=now)
-                except CorosError as exc:
-                    if exc.code == "coros_rate_limited":
-                        ledger.defer_account(now + max(60, exc.retry_after))
-                    raise
+                client = _refresh_export_session(
+                    http, args.session_file, now=int(time.time()), ledger=ledger,
+                )
                 if (client.region, client.account_id) != (session["region"], session["account_id"]):
                     raise CorosError("coros_account_mismatch")
             summary = export_coros_activities(
