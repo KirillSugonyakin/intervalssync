@@ -213,7 +213,6 @@ name = "intervalssync"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
-    { name = "bcrypt" },
     { name = "dropbox" },
     { name = "flet" },
     { name = "flet-permission-handler" },
@@ -225,14 +224,20 @@ dependencies = [
     { name = "websocket-client" },
 ]
 
+[package.optional-dependencies]
+coros-password = [
+    { name = "bcrypt" },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "bcrypt" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "bcrypt", specifier = ">=4.3,<6" },
+    { name = "bcrypt", marker = "extra == 'coros-password'", specifier = ">=4.3,<6" },
     { name = "dropbox", specifier = ">=12.0.2" },
     { name = "flet", specifier = "==0.86.1" },
     { name = "flet-permission-handler", specifier = "==0.86.1" },
@@ -243,9 +248,13 @@ requires-dist = [
     { name = "requests", specifier = ">=2.33.1" },
     { name = "websocket-client", specifier = ">=1.8.0" },
 ]
+provides-extras = ["coros-password"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8" }]
+dev = [
+    { name = "bcrypt", specifier = ">=4.3,<6" },
+    { name = "pytest", specifier = ">=8" },
+]
 
 [[package]]
 name = "msgpack"

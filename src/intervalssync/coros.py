@@ -133,7 +133,10 @@ class CorosClient:
             raise CorosError(failure) from None
 
     def password_login(self, email: str, password: str) -> str:
-        import bcrypt
+        try:
+            import bcrypt
+        except ImportError:
+            raise CorosError("coros_login_failed") from None
 
         digest = hashlib.md5(password.encode("utf-8"), usedforsecurity=False).hexdigest().encode("ascii")
         salt = bcrypt.gensalt(rounds=10)

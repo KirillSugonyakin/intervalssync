@@ -9,7 +9,6 @@ license = "MIT"
 license-files = ["LICENSE", "third_party/pelocore/LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "bcrypt>=4.3,<6",
     "dropbox>=12.0.2",
     # Pin exact: `flet build` resolves deps from pyproject (not uv.lock). A
     # newer Python `flet` with an older Flutter client (or vice versa) breaks
@@ -24,6 +23,9 @@ dependencies = [
     "websocket-client>=1.8.0",
 ]
 
+[project.optional-dependencies]
+coros-password = ["bcrypt>=4.3,<6"]
+
 [project.urls]
 Homepage = "https://github.com/jorge-huxley/intervalssync"
 Repository = "https://github.com/jorge-huxley/intervalssync"
@@ -36,7 +38,7 @@ intervalssync = "intervalssync.cli:main"
 intervalssync-gui = "intervalssync.gui.app:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "bcrypt>=4.3,<6"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
