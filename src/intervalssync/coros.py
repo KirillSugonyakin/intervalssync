@@ -59,6 +59,23 @@ def _identifier(value) -> str:
     return str(value)
 
 
+def coros_refresh_cookies(cookies: dict) -> dict[str, str]:
+    selected = {
+        name: value for name, value in cookies.items()
+        if re.fullmatch(r"acct_(?:uid|ext)_[0-9]+", name)
+    }
+    if (
+        not any(name.startswith("acct_ext_") for name in selected)
+        or any(
+            not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,2048}", value)
+            or any(character in value for character in (';', ',', '"', chr(92)))
+            for value in selected.values()
+        )
+    ):
+        raise CorosError("coros_reauthorization_required")
+    return selected
+
+
 class CorosClient:
     def __init__(self, http, *, region: str, token: str, account_id: str | None):
         if region not in REGIONS or not re.fullmatch(r"[A-Za-z0-9_.=~+/-]{1,4096}", token):
@@ -110,6 +127,29 @@ class CorosClient:
             return envelope["data"]
         except (ValueError, KeyError, TypeError):
             raise CorosError(failure) from None
+
+    def refresh_session(self, cookies: dict) -> tuple[str, dict[str, str]]:
+        remembered = coros_refresh_cookies(cookies)
+        response = self._request(
+            "POST", self.base + "/account/refresh",
+            failure="coros_session_refresh_failed",
+            headers={"Cookie": "; ".join(f"{key}={value}" for key, value in remembered.items())},
+        )
+        try:
+            envelope = response.json()
+            if envelope["result"] != "0000":
+                raise CorosError("coros_reauthorization_required")
+            token = envelope["data"]["accessToken"]
+            if not isinstance(token, str):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            raise CorosError("coros_session_refresh_failed") from None
+        rotated = {
+            key: value for key, value in response.cookies.get_dict().items() if value
+        }
+        if not any(key.startswith("acct_ext_") for key in rotated):
+            raise CorosError("coros_session_refresh_failed")
+        return token, coros_refresh_cookies(remembered | rotated)
 
     def check_session(self) -> None:
         self._checked = False
