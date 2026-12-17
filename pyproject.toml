@@ -23,6 +23,9 @@ dependencies = [
     "websocket-client>=1.8.0",
 ]
 
+[project.optional-dependencies]
+coros-password = ["bcrypt>=4.3,<6"]
+
 [project.urls]
 Homepage = "https://github.com/jorge-huxley/intervalssync"
 Repository = "https://github.com/jorge-huxley/intervalssync"
@@ -35,7 +38,7 @@ intervalssync = "intervalssync.cli:main"
 intervalssync-gui = "intervalssync.gui.app:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "bcrypt>=4.3,<6"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

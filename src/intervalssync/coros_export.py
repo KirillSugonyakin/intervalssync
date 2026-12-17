@@ -85,7 +85,7 @@ def _delay(row, error=None):
 
 def export_coros_activities(
     intervals, coros, ledger, *, oldest, newest, dry_run=False, limit=1,
-    types=(), providers=(), activity_id=None, try_unverified_sport=False,
+    types=(), providers=(), activity_id=None, try_unverified_sport=False, session_checked=False,
 ):
     summary = dict.fromkeys((
         "listed", "selected", "downloaded", "uploaded", "verified", "linked",
@@ -97,7 +97,8 @@ def export_coros_activities(
         summary["failed"] = 1
         return {"ok": False, "code": "coros_rate_limited", **summary}
     try:
-        coros.check_session()
+        if not session_checked:
+            coros.check_session()
     except CorosError as exc:
         if exc.code == "coros_rate_limited" and not dry_run:
             ledger.defer_account(now + _delay(None, exc))

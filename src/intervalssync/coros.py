@@ -88,6 +88,10 @@ class CorosClient:
         self.account_id = account_id
         self._checked = False
 
+    @property
+    def session_checked(self) -> bool:
+        return self._checked
+
     def _request(self, method, url, *, failure, **kwargs):
         try:
             response = self._http.request(
@@ -127,6 +131,41 @@ class CorosClient:
             return envelope["data"]
         except (ValueError, KeyError, TypeError):
             raise CorosError(failure) from None
+
+    def password_login(self, email: str, password: str) -> str:
+        try:
+            import bcrypt
+        except ImportError:
+            raise CorosError("coros_login_failed") from None
+
+        digest = hashlib.md5(password.encode("utf-8"), usedforsecurity=False).hexdigest().encode("ascii")
+        salt = bcrypt.gensalt(rounds=10)
+        try:
+            response = self._request(
+                "POST", self.base + "/account/login", failure="coros_login_failed",
+                json={
+                    "account": email, "accountType": 2,
+                    "p1": bcrypt.hashpw(digest, salt).decode("ascii"),
+                    "p2": salt.decode("ascii"),
+                },
+            )
+        finally:
+            self._http.cookies.clear()
+        try:
+            envelope = response.json()
+            if envelope["result"] != "0000":
+                raise CorosError("coros_reauthorization_required")
+            data = envelope["data"]
+            if not isinstance(data, dict):
+                raise TypeError
+            if data.get("loginTicket") and not data.get("accessToken"):
+                raise CorosError("coros_reauthorization_required")
+            token = data["accessToken"]
+            if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.=~+/-]{1,4096}", token):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise CorosError("coros_login_failed") from None
+        return token
 
     def refresh_session(self, cookies: dict) -> tuple[str, dict[str, str]]:
         remembered = coros_refresh_cookies(cookies)

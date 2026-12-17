@@ -61,6 +61,12 @@ def _save_session(path: Path, value: dict):
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(path)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -112,20 +118,75 @@ def _save_rotated_session(http, path, session, credentials, now):
     return _finish_rotation(http, path, replacement)
 
 
-def _refresh_export_session(http, path, *, now, ledger=None):
+def _load_login_secret(path):
+    try:
+        with _session_file(path) as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                raise ValueError
+            payload = handle.read(8193)
+        if len(payload) > 8192:
+            raise ValueError
+        secret = json.loads(payload)
+        if not isinstance(secret, dict) or any(
+            not isinstance(secret.get(key), str) or not secret[key] for key in ("email", "password")
+        ):
+            raise ValueError
+    except (OSError, ValueError):
+        raise CorosError("coros_login_secret_invalid") from None
+    return secret["email"], secret["password"]
+
+
+def _check_or_login(http, path, session, client, login_secret):
+    try:
+        client.check_session()
+    except CorosError as exc:
+        if exc.code != "coros_reauthorization_required":
+            raise
+    else:
+        return client
+
+    try:
+        token = client.password_login(*_load_login_secret(login_secret))
+    except CorosError as exc:
+        if exc.code == "coros_rate_limited":
+            raise CorosError("coros_login_rate_limited", retry_after=exc.retry_after) from None
+        raise
+    replacement = {"region": session["region"], "account_id": session["account_id"], "token": token}
+    try:
+        _save_session(_pending_session_path(path), replacement)
+    except OSError:
+        raise CorosError("coros_login_failed") from None
+    return _finish_login(http, path, replacement)
+
+
+def _finish_login(http, path, replacement):
+    try:
+        return _finish_rotation(http, path, replacement)
+    except OSError:
+        raise CorosError("coros_login_failed") from None
+    except CorosError as exc:
+        if exc.code in ("coros_read_failed", "coros_account_invalid"):
+            raise CorosError("coros_login_failed") from None
+        if exc.code == "coros_rate_limited":
+            raise CorosError("coros_login_rate_limited", retry_after=exc.retry_after) from None
+        raise
+
+
+def _refresh_export_session(http, path, *, now, ledger=None, login_secret=None):
     with _session_lock(path):
         session = _load_session(path)
         if ledger is not None and ledger.throttled(now):
             return _client(http, session)
         try:
-            return _refresh_locked_session(http, path, session, now)
+            return _refresh_locked_session(http, path, session, now, login_secret=login_secret)
         except CorosError as exc:
-            if ledger is not None and exc.code == "coros_rate_limited":
+            if ledger is not None and exc.code in ("coros_rate_limited", "coros_login_rate_limited"):
                 ledger.defer_account(now + max(60, exc.retry_after))
             raise
 
 
-def _refresh_locked_session(http, path, session, now):
+def _refresh_locked_session(http, path, session, now, *, login_secret=None):
     pending_path = _pending_session_path(path)
     try:
         replacement = _load_session(pending_path)
@@ -134,9 +195,13 @@ def _refresh_locked_session(http, path, session, now):
     if replacement is not None:
         if (replacement["region"], replacement["account_id"]) != (session["region"], session["account_id"]):
             raise CorosError("coros_account_mismatch")
+        if login_secret is not None:
+            return _finish_login(http, path, replacement)
         return _finish_rotation(http, path, replacement)
 
     client = _client(http, session)
+    if login_secret is not None:
+        return _check_or_login(http, path, session, client, login_secret)
     cookies = session.get("refresh_cookies")
     if not cookies:
         return client
@@ -227,13 +292,17 @@ def export_coros(args):
         ) as ledger:
             http.trust_env = False
             client = _client(http, session)
-            if (
-                os.name != "nt" and os.getenv("COROS_AUTO_REFRESH", "").casefold() == "true"
+            login_secret = None
+            if os.getenv("COROS_AUTO_REAUTH", "").casefold() == "true":
+                login_secret = Path(os.getenv("COROS_LOGIN_SECRET_FILE", "/run/secrets/coros_login"))
+            cookie_refresh = (
+                os.getenv("COROS_AUTO_REFRESH", "").casefold() == "true"
                 and (session.get("refresh_cookies") or _pending_session_path(args.session_file).exists())
-                and not args.dry_run and not ledger.throttled(int(time.time()))
-            ):
+            )
+            if os.name != "nt" and not args.dry_run and (login_secret is not None or cookie_refresh):
                 client = _refresh_export_session(
                     http, args.session_file, now=int(time.time()), ledger=ledger,
+                    login_secret=login_secret,
                 )
                 if (client.region, client.account_id) != (session["region"], session["account_id"]):
                     raise CorosError("coros_account_mismatch")
@@ -242,6 +311,7 @@ def export_coros(args):
                 newest=args.newest, dry_run=args.dry_run, limit=args.limit,
                 types=tuple(args.type or ()), providers=tuple(args.provider or ()),
                 activity_id=args.activity_id, try_unverified_sport=args.try_unverified_sport,
+                session_checked=client.session_checked,
             )
     except (CorosError, OSError, ValueError, requests.RequestException, sqlite3.Error) as exc:
         code = getattr(exc, "code", "coros_export_failed")
