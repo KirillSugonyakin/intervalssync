@@ -153,13 +153,18 @@ def _check_or_login(http, path, session, client, login_secret):
             raise CorosError("coros_login_rate_limited", retry_after=exc.retry_after) from None
         raise
     replacement = {"region": session["region"], "account_id": session["account_id"], "token": token}
-    _save_session(_pending_session_path(path), replacement)
+    try:
+        _save_session(_pending_session_path(path), replacement)
+    except OSError:
+        raise CorosError("coros_login_failed") from None
     return _finish_login(http, path, replacement)
 
 
 def _finish_login(http, path, replacement):
     try:
         return _finish_rotation(http, path, replacement)
+    except OSError:
+        raise CorosError("coros_login_failed") from None
     except CorosError as exc:
         if exc.code in ("coros_read_failed", "coros_account_invalid"):
             raise CorosError("coros_login_failed") from None
