@@ -34,3 +34,12 @@ def test_sparse_sensor_trace_cannot_establish_identity():
     from intervalssync.coros_fingerprint import trace_digest
 
     assert trace_digest(fit("coros", seconds=8)) is None
+
+
+def test_reencoded_trace_accepts_trimmed_endpoint_only_with_consistent_dense_sensors():
+    from intervalssync.coros_fingerprint import FitIdentity
+
+    original = FitIdentity.from_fit(fit("concept2"))
+    assert FitIdentity.from_fit(fit("coros", seconds=64)).same_recording(original)
+    assert not FitIdentity.from_fit(fit("coros", seconds=64, change=2)).same_recording(original)
+    assert not FitIdentity.from_fit(fit("coros", seconds=8)).same_recording(original)

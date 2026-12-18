@@ -8,3 +8,9 @@ create table coros_activity_exports (
 );
 
 create table coros_export_backoff (account text primary key, retry_at integer not null);
+
+create table coros_uncertain_matches (
+    account text not null, activity_id text not null, last_cycle text not null,
+    checks integer not null check (checks between 1 and 2),
+    primary key (account, activity_id)
+);

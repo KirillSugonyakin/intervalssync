@@ -3,6 +3,7 @@
 import random
 import re
 import time
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 
@@ -121,12 +122,28 @@ def export_coros_activities(
             windows[day] = coros.list_activities(day - timedelta(days=1), day + timedelta(days=1))
         return windows[day]
 
-    def identity_matches(remote_activity, digest, trace, *, alternative=None):
-        observed = coros.fit_identity(remote_activity)
-        return observed is not None and (
-            observed.matches(digest, trace)
-            or (alternative is not None and observed.matches(alternative.sha256, alternative.trace_sha256))
-        )
+    cycle = uuid4().hex
+
+    def observe(uncertain):
+        if not dry_run and (not uncertain or target_activity_id is None):
+            ledger.observe_match(activity_id, cycle, uncertain=uncertain)
+
+    def saved_identity(candidate):
+        observed = coros.fit_identity(candidate)
+        if observed is None:
+            return False
+        if observed.matches(saved["fit_sha256"], saved["trace_sha256"]):
+            return True
+        # Bind the freshly fetched source to the bytes previously registered.
+        original = FitIdentity.from_fit(intervals.original_fit(activity_id))
+        if original.sha256 != saved["fit_sha256"]:
+            source_item = activities.get(activity_id) or intervals.get(activity_id)
+            if not _is_concept2_virtual_row(source_item):
+                return False
+            original = FitIdentity.from_fit(intervals.generated_fit(activity_id))
+            if original.sha256 != saved["fit_sha256"]:
+                return False
+        return observed.same_recording(original)
 
     queued = {item["activity_id"]: item for item in ledger.due(now)}
     discovered = sorted(activities, key=lambda key: str(activities[key].get("start_date", "")))
@@ -179,13 +196,19 @@ def export_coros_activities(
                 observation = coros.import_status(job) if job else ImportObservation(ImportStatus.UNKNOWN)
                 proven = len(close) == 1 and (
                     (observation.status is ImportStatus.COMPLETE and observation.label == close[0].label)
-                    or identity_matches(close[0], saved["fit_sha256"], saved["trace_sha256"])
+                    or saved_identity(close[0])
                 )
                 if proven:
                     if close[0].local_day != day:
                         raise CorosError("coros_calendar_day_mismatch")
                     if dry_run or record("verified", label=close[0].label):
+                        observe(False)
                         summary["verified"] += 1
+                    continue
+                if close:
+                    observe(True)
+                    record(state, now, reason="possible_destination_duplicate")
+                    summary["conflicted"] += 1
                     continue
                 if observation.status is ImportStatus.FAILED:
                     if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed"):
@@ -212,7 +235,8 @@ def export_coros_activities(
             if not oldest <= day <= newest:
                 if activity_id not in queued:
                     continue
-                if concept2_virtual_row and not try_unverified_sport:
+                if (concept2_virtual_row and not try_unverified_sport and state != "verified"
+                        and not ledger.has_uncertain_match(activity_id)):
                     # Defer old rows so the bounded queue can reach other imports.
                     if saved and not dry_run:
                         ledger.update(
@@ -236,8 +260,16 @@ def export_coros_activities(
                     remote_item.label == saved["label_id"] and remote_item.local_day == day
                     for remote_item in remote
                 ):
+                    observe(False)
                     summary["skipped"] += 1
                 else:
+                    close = _nearby(remote, start)
+                    if len(close) == 1 and close[0].local_day == day and saved_identity(close[0]):
+                        if dry_run or record("verified", label=close[0].label):
+                            observe(False)
+                            summary["linked"] += 1
+                            continue
+                    observe(True)
                     summary["conflicted"] += 1
                 continue
             duration = item.get("elapsed_time")
@@ -278,22 +310,25 @@ def export_coros_activities(
                     continue
             if close:
                 # Time and duration alone cannot safely establish an identity.
-                if (
-                    len(close) == 1 and close[0].local_day == day
-                    and identity_matches(
-                        close[0], identity.sha256, identity.trace_sha256,
-                        alternative=original_identity if concept2_virtual_row else None,
-                    )
-                ):
+                observed = (coros.fit_identity(close[0])
+                            if len(close) == 1 and close[0].local_day == day else None)
+                if observed and (observed.same_recording(identity)
+                                 or concept2_virtual_row and observed.same_recording(original_identity)):
                     if dry_run or record(
                         "verified", label=close[0].label, digest=identity.sha256, trace=identity.trace_sha256,
                         provider_id=_provider_id(item), day=day.isoformat(), start=start,
                     ):
+                        observe(False)
                         summary["linked"] += 1
                         continue
-                defer_source("possible_destination_duplicate")
+                observe(True)
+                record("held", now, reason="coros_import_failed" if reconsider_rejection else "possible_destination_duplicate")
                 summary["conflicted"] += 1
                 continue
+            if concept2_virtual_row and not oldest <= day <= newest and not try_unverified_sport:
+                summary["pending"] += 1
+                continue
+            observe(False)
             summary["selected"] += 1
             if dry_run:
                 continue
@@ -348,6 +383,7 @@ def export_coros_activities(
             ):
                 break
 
+    summary["unresolved_matches"] = ledger.unresolved_matches()
     result = {"ok": summary["failed"] == 0, **summary}
     if failure_code:
         result["code"] = failure_code

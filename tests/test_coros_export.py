@@ -558,3 +558,28 @@ def test_late_rejection_does_not_change_the_replacement_job(database, concept2_e
         assert report["failed"] == 0
         assert ledger.get("i1")["state"] == "accepted"
         assert ledger.get("i1")["job_id"] == "job-2"
+
+
+def test_uncertain_match_counts_distinct_cycles_and_clears_after_relink(database, monkeypatch):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger
+    intervals, dest = source()
+    intervals.original_fit.return_value = b"fit"
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *_: coros_export.OriginDecision.ELIGIBLE)
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 0)
+        ledger.update("i1", "verified", 0, expected="pending", label="old", day=DAY.isoformat(),
+                      start=START, digest=FitIdentity.from_fit(b"fit").sha256)
+        dest.list_activities.return_value = [CorosActivity("changed", START, 1200, 999, DAY)]
+        dest.fit_identity.return_value = FitIdentity.from_fit(b"other")
+        def run(**kwargs):
+            return coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY, **kwargs)
+        assert run()["unresolved_matches"] == 0
+        assert run(dry_run=True)["unresolved_matches"] == 0
+    with DeliveryLedger(database, "eu:1") as ledger:
+        assert run()["unresolved_matches"] == 1
+        dest.fit_identity.return_value = FitIdentity.from_fit(b"fit")
+        assert run()["unresolved_matches"] == 0
+        assert ledger.get("i1")["label_id"] == "changed"
+        assert run()["skipped"] == 1
+    dest.submit_fit.assert_not_called()

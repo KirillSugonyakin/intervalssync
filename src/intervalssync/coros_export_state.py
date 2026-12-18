@@ -41,12 +41,40 @@ class DeliveryLedger:
     def due(self, now):
         with closing(self.connection.execute(
             """select * from coros_activity_exports
-               where account=? and state in ('pending','retry','staging','submitting','accepted','held')
+               where account=? and (state in ('pending','retry','staging','submitting','accepted','held') or exists (
+                   select 1 from coros_uncertain_matches m where m.account=coros_activity_exports.account
+                   and m.activity_id=coros_activity_exports.activity_id))
                  and next_attempt_at <= ?
                order by next_attempt_at, activity_id limit 100""",
             (self.account, now),
         )) as cursor:
             return cursor.fetchall()
+
+    def observe_match(self, activity_id, cycle, *, uncertain):
+        with self.connection:
+            if uncertain:
+                self.connection.execute(
+                    """insert into coros_uncertain_matches values (?,?,?,1)
+                       on conflict(account,activity_id) do update set
+                       last_cycle=excluded.last_cycle, checks=min(2,checks+1)
+                       where last_cycle<>excluded.last_cycle""", (self.account, activity_id, cycle),
+                )
+            else:
+                self.connection.execute(
+                    "delete from coros_uncertain_matches where account=? and activity_id=?",
+                    (self.account, activity_id),
+                )
+
+    def has_uncertain_match(self, activity_id):
+        return self.connection.execute(
+            "select 1 from coros_uncertain_matches where account=? and activity_id=?",
+            (self.account, activity_id),
+        ).fetchone() is not None
+
+    def unresolved_matches(self):
+        return self.connection.execute(
+            "select count(*) from coros_uncertain_matches where account=? and checks=2", (self.account,),
+        ).fetchone()[0]
 
     def throttled(self, now):
         return self.connection.execute(
