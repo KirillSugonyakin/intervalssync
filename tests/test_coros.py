@@ -127,3 +127,9 @@ def test_recover_import_job_requires_unique_recent_single_fit(variant, expected)
 
     found = client.find_import(b"original", not_before=datetime(2026, 12, 9, tzinfo=timezone.utc))
     assert found == (("job1", ImportObservation(ImportStatus.FAILED)) if expected else None)
+
+
+def test_an_error_on_a_processing_import_is_not_a_terminal_rejection():
+    from intervalssync.coros import CorosClient, ImportStatus
+
+    assert CorosClient._import_observation({"status": 1, "errorSize": 1}).status is ImportStatus.PENDING

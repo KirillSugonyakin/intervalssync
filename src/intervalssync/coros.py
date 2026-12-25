@@ -418,7 +418,7 @@ class CorosClient:
     def _import_observation(job: dict) -> ImportObservation:
         try:
             status = int(job["status"])
-            if int(job.get("errorSize", 0) or 0) > 0 or status < 0:
+            if status < 0 or (status == 2 and int(job.get("errorSize", 0) or 0) > 0):
                 return ImportObservation(ImportStatus.FAILED)
         except (KeyError, TypeError, ValueError):
             return ImportObservation(ImportStatus.UNKNOWN)
