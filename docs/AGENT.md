@@ -292,3 +292,14 @@ import history using COROS's upload checksum. It checks the destination
 activity listing before recording the outcome. A confirmed rejection
 reports `coros_import_failed`. Missing or ambiguous job evidence keeps
 the activity pending without starting another import.
+
+Within the active export window, a `Ride` with a confirmed COROS rejection
+can receive one compatibility registration. The original FIT must match the
+rejected upload and still pass recorder provenance checks. The compatibility
+file removes FIT developer extensions and must retain identical standard
+messages, including sport, timing, laps, and samples. A fresh complete COROS
+listing must show no nearby activity before registration. The relay database
+stores the original checksum and rejected job alongside the new attempt.
+An uncertain registration is reconciled before another write, and a rejected
+compatibility file is held for review. The relay database needs the additive
+compatibility migration before running this build.

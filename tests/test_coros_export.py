@@ -626,3 +626,91 @@ def test_recover_missing_job_from_the_previously_staged_fit(database, job_status
         dest.find_import.assert_called_once()
     else:
         dest.find_import.assert_not_called()
+
+
+def test_rejected_ride_uses_one_compatibility_registration_across_restart(database, monkeypatch):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger, TERMINAL_IMPORT_HOLD
+    from intervalssync.coros_origin import OriginDecision
+
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
+    monkeypatch.setattr(coros_export, "build_cycling_compatibility_fit", lambda fit, start: b"compat")
+    intervals, dest = source()
+    original_sha = FitIdentity.from_fit(b"fit").sha256
+    compat_sha = FitIdentity.from_fit(b"compat").sha256
+    dest.import_status.return_value = ImportObservation(ImportStatus.FAILED)
+
+    def uncertain(fit, *, before_register, **_):
+        assert fit == b"compat"
+        before_register()
+        raise CorosError("coros_registration_unknown")
+
+    dest.submit_fit.side_effect = uncertain
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 10)
+        assert ledger.update(
+            "i1", "held", TERMINAL_IMPORT_HOLD, expected="pending", day=DAY.isoformat(), start=START,
+            digest=original_sha, job="original-job", reason="coros_import_failed",
+        )
+        preview = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY, dry_run=True)
+        assert preview["selected"] == 1
+        assert ledger.get("i1")["job_id"] == "original-job"
+        dest.submit_fit.assert_not_called()
+        report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
+        assert report["code"] == "coros_registration_unknown"
+        saved = ledger.get("i1")
+        assert saved["state"] == "submitting"
+        assert saved["fit_sha256"] == compat_sha
+        assert saved["compatibility_original_sha256"] == original_sha
+        assert saved["compatibility_original_job_id"] == "original-job"
+        assert ledger.update("i1", "submitting", 0, expected="submitting", token=saved["claim_token"])
+
+    dest.find_import.return_value = ("compat-job", ImportObservation(ImportStatus.FAILED))
+    with DeliveryLedger(database, "eu:1") as ledger:
+        report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
+        assert report["code"] == "coros_import_failed"
+        saved = ledger.get("i1")
+        assert saved["state"] == "held"
+        assert saved["reason"] == "coros_import_failed_final"
+        assert saved["job_id"] == "compat-job"
+        assert saved["compatibility_original_job_id"] == "original-job"
+        report = coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
+        assert report["pending"] == 0
+    assert dest.find_import.call_args.args == (b"compat",)
+    dest.submit_fit.assert_called_once()
+
+
+@pytest.mark.parametrize("condition", ["nearby", "listing_incomplete", "original_pending", "changed_fit"])
+def test_compatibility_registration_is_blocked_without_complete_absence_and_terminal_failure(
+    database, monkeypatch, condition,
+):
+    from intervalssync import coros_export
+    from intervalssync.coros_export_state import DeliveryLedger, TERMINAL_IMPORT_HOLD
+    from intervalssync.coros_origin import OriginDecision
+
+    monkeypatch.setattr(coros_export, "classify_origin", lambda *args: OriginDecision.ELIGIBLE)
+    monkeypatch.setattr(coros_export, "build_cycling_compatibility_fit", lambda fit, start: b"compat")
+    intervals, dest = source()
+    dest.import_status.return_value = ImportObservation(
+        ImportStatus.PENDING if condition == "original_pending" else ImportStatus.FAILED
+    )
+    if condition == "nearby":
+        dest.list_activities.return_value = [CorosActivity("other", START, 1200, local_day=DAY)]
+        dest.fit_identity.return_value = None
+    if condition == "listing_incomplete":
+        dest.list_activities.side_effect = CorosError("coros_listing_incomplete")
+    if condition == "changed_fit":
+        intervals.original_fit.return_value = b"changed"
+
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 10)
+        assert ledger.update(
+            "i1", "held", TERMINAL_IMPORT_HOLD, expected="pending", day=DAY.isoformat(), start=START,
+            digest=FitIdentity.from_fit(b"fit").sha256, job="original-job", reason="coros_import_failed",
+        )
+        coros_export.export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY)
+        saved = ledger.get("i1")
+        assert saved["state"] == "held"
+        assert saved["job_id"] == "original-job"
+        assert saved["compatibility_original_job_id"] is None
+    dest.submit_fit.assert_not_called()

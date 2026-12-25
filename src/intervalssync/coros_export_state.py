@@ -22,7 +22,10 @@ class DeliveryLedger:
         )
         self.connection.row_factory = sqlite3.Row
         try:
-            self.connection.execute("select state, job_id from coros_activity_exports limit 0")
+            self.connection.execute(
+                "select state, job_id, compatibility_original_sha256, compatibility_original_job_id "
+                "from coros_activity_exports limit 0"
+            )
             self.connection.execute("select retry_at from coros_export_backoff limit 0")
         except sqlite3.Error:
             self.connection.close()
@@ -101,7 +104,7 @@ class DeliveryLedger:
 
     def claim(
         self, activity_id, now, *, day, start, duration, digest, provider_id, trace=None,
-        held_reason=None, approved_sport_pilot=False, rejected_digest=None,
+        held_reason=None, approved_sport_pilot=False, rejected_digest=None, compatibility_rejected_job=None,
     ):
         """One process can enter registration for a source/FIT at a time."""
         token = uuid4().hex
@@ -111,7 +114,10 @@ class DeliveryLedger:
                     """update coros_activity_exports
                        set state='staging', attempt_count=attempt_count+1,
                            claim_token=?, next_attempt_at=?, job_id=NULL,
-                           local_day=?, start_time=?, duration_seconds=?, fit_sha256=?, trace_sha256=?, provider_id=?
+                           local_day=?, start_time=?, duration_seconds=?, fit_sha256=?, trace_sha256=?, provider_id=?,
+                           compatibility_original_sha256=case when ? is not null then fit_sha256
+                                                               else compatibility_original_sha256 end,
+                           compatibility_original_job_id=coalesce(?,compatibility_original_job_id)
                        where account=? and activity_id=? and (
                            (? is null and ? is null and next_attempt_at<=?
                             and state in ('pending','retry','staging'))
@@ -122,17 +128,21 @@ class DeliveryLedger:
                                and fit_sha256<>? and job_id is not null
                                and (next_attempt_at<=? or next_attempt_at=?))
                          )
+                         and (? is null or (job_id=? and compatibility_original_sha256 is null))
                          and not exists (
                            select 1 from coros_activity_exports other
                            where other.account=? and other.activity_id<>?
-                             and other.state in ('staging','submitting','accepted','verified')
-                             and other.start_time between ? and ?
+                             and (other.compatibility_original_sha256=?
+                                  or (other.state in ('staging','submitting','accepted','verified')
+                                      and other.start_time between ? and ?))
                          )""",
                     (token, now + 300, day, start, duration, digest, trace, provider_id,
+                     compatibility_rejected_job, compatibility_rejected_job,
                      self.account, activity_id, rejected_digest, held_reason, now,
                      rejected_digest, held_reason, now, approved_sport_pilot,
                      rejected_digest, digest, now, TERMINAL_IMPORT_HOLD,
-                     self.account, activity_id, start - 300, start + 300),
+                     compatibility_rejected_job, compatibility_rejected_job,
+                     self.account, activity_id, digest, start - 300, start + 300),
                 )
                 return token if cursor.rowcount == 1 else None
         except sqlite3.IntegrityError:

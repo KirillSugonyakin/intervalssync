@@ -12,6 +12,7 @@ import requests
 
 from . import intervals_icu
 from .coros import CorosError, ImportObservation, ImportStatus
+from .coros_compatibility import build_cycling_compatibility_fit
 from .coros_export_state import TERMINAL_IMPORT_HOLD
 from .coros_fingerprint import FitIdentity, read_fit_messages
 from .coros_origin import OriginDecision, classify_origin, is_coros_metadata
@@ -143,13 +144,20 @@ def export_coros_activities(
         saved = ledger.get(activity_id)
         state = saved["state"] if saved else "pending"
         owned_token = None
+        compatibility_original = saved["compatibility_original_sha256"] if saved else None
 
         @cache
         def staged_fit():
             # Source files may change after registration. Use only bytes bound to the ledger.
             fit = intervals.original_fit(activity_id)
-            if sha256(fit).hexdigest() == saved["fit_sha256"]:
+            digest = sha256(fit).hexdigest()
+            if digest == saved["fit_sha256"]:
                 return fit
+            if compatibility_original and digest == compatibility_original:
+                variant = build_cycling_compatibility_fit(fit, saved["start_time"])
+                if variant is not None and sha256(variant).hexdigest() == saved["fit_sha256"]:
+                    return variant
+                return None
             source_item = activities.get(activity_id) or intervals.get(activity_id)
             if _is_concept2_virtual_row(source_item):
                 fit = intervals.generated_fit(activity_id)
@@ -166,11 +174,14 @@ def export_coros_activities(
             fit = staged_fit()
             return fit is not None and observed.same_recording(FitIdentity.from_fit(fit))
 
-        reconsider_rejection = (
+        rejected = (
             state == "held" and saved["reason"] == "coros_import_failed"
             and bool(saved["job_id"] and saved["fit_sha256"])
-            and _is_concept2_virtual_row(activities.get(activity_id, {}))
         )
+        current_item = activities.get(activity_id, {})
+        compatibility_rejection = rejected and not compatibility_original and current_item.get("type") == "Ride"
+        reconsider_rejection = rejected and (_is_concept2_virtual_row(current_item) or compatibility_rejection)
+        compatibility_upload = compatibility_rejection or bool(compatibility_original)
 
         def record(new_state, when=now, **fields):
             return not dry_run and ledger.update(
@@ -193,7 +204,8 @@ def export_coros_activities(
                 and not approved_sport_pilot
                 and not (reconsider_rejection and saved["next_attempt_at"] == TERMINAL_IMPORT_HOLD)
             ):
-                summary["pending"] += 1
+                terminal_hold = state == "held" and saved["next_attempt_at"] == TERMINAL_IMPORT_HOLD
+                summary["skipped" if terminal_hold else "pending"] += 1
                 continue
 
             if saved and state in ("accepted", "submitting"):
@@ -229,7 +241,8 @@ def export_coros_activities(
                     summary["conflicted"] += 1
                     continue
                 if observation.status is ImportStatus.FAILED:
-                    if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed", job=job):
+                    reason = "coros_import_failed_final" if compatibility_original else "coros_import_failed"
+                    if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason=reason, job=job):
                         summary["failed"] += 1
                         failure_code = "coros_import_failed"
                     else:
@@ -252,6 +265,10 @@ def export_coros_activities(
             start, day, offset = _activity_time(item)
             concept2_virtual_row = _is_concept2_virtual_row(item)
             if not oldest <= day <= newest:
+                if compatibility_upload and state != "verified":
+                    defer_source("coros_compatibility_outside_window")
+                    summary["skipped"] += 1
+                    continue
                 if activity_id not in queued:
                     continue
                 if (concept2_virtual_row and not try_unverified_sport and state != "verified"
@@ -334,7 +351,9 @@ def export_coros_activities(
                 if observed and (observed.same_recording(identity)
                                  or concept2_virtual_row and observed.same_recording(original_identity)):
                     if dry_run or record(
-                        "verified", label=close[0].label, digest=identity.sha256, trace=identity.trace_sha256,
+                        "verified", label=close[0].label,
+                        digest=None if compatibility_original else identity.sha256,
+                        trace=None if compatibility_original else identity.trace_sha256,
                         provider_id=_provider_id(item), day=day.isoformat(), start=start,
                     ):
                         observe(False)
@@ -347,6 +366,33 @@ def export_coros_activities(
             if concept2_virtual_row and not oldest <= day <= newest and not try_unverified_sport:
                 summary["pending"] += 1
                 continue
+            if compatibility_upload:
+                if (
+                    item.get("type") != "Ride" or start != saved["start_time"] or day.isoformat() != saved["local_day"]
+                    or (compatibility_original and original_identity.sha256 != compatibility_original)
+                ):
+                    record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed_final")
+                    summary["skipped"] += 1
+                    continue
+                variant = build_cycling_compatibility_fit(fit, start)
+                if variant is None:
+                    record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed_final")
+                    summary["skipped"] += 1
+                    continue
+                fit = variant
+                identity = FitIdentity.from_fit(fit)
+                if identity.sha256 == original_identity.sha256 or (
+                    compatibility_original and identity.sha256 != saved["fit_sha256"]
+                ):
+                    record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed_final")
+                    summary["skipped"] += 1
+                    continue
+            if compatibility_upload:
+                original_job = saved["job_id"] if compatibility_rejection else saved["compatibility_original_job_id"]
+                if not original_job or coros.import_status(original_job).status is not ImportStatus.FAILED:
+                    defer_source("coros_compatibility_failure_unconfirmed")
+                    summary["pending"] += 1
+                    continue
             observe(False)
             summary["selected"] += 1
             if dry_run:
@@ -358,6 +404,7 @@ def export_coros_activities(
                 held_reason=saved["reason"] if state == "held" else None,
                 approved_sport_pilot=approved_sport_pilot,
                 rejected_digest=saved["fit_sha256"] if reconsider_rejection else None,
+                compatibility_rejected_job=saved["job_id"] if compatibility_rejection else None,
             )
             if not owned_token:
                 if state in ("pending", "retry"):
@@ -368,6 +415,10 @@ def export_coros_activities(
 
             def before_register():
                 nonlocal state
+                if compatibility_upload:
+                    latest = coros.list_activities(day - timedelta(days=1), day + timedelta(days=1))
+                    if _nearby(latest, start):
+                        raise CorosError("coros_compatibility_destination_changed")
                 if not ledger.begin_registration(activity_id, owned_token, int(time.time())):
                     raise CorosError("coros_claim_lost")
                 state = "submitting"
