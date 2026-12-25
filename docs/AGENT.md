@@ -282,3 +282,13 @@ the command preserves mappings and performs no ambiguous write.
 ### Zone sync
 
 Reads FTP, LTHR, max HR, power/HR zones, and weight from intervals.icu and writes them to the iGPSPORT profile (CLI only for now).
+
+### COROS import recovery
+
+The relay build can recover a missing COROS import job ID on a later
+`export-coros-activities` cycle. It verifies the current FIT against the
+delivery ledger, then looks for a unique single-file job in the account's
+import history using COROS's upload checksum. It checks the destination
+activity listing before recording the outcome. A confirmed rejection
+reports `coros_import_failed`. Missing or ambiguous job evidence keeps
+the activity pending without starting another import.

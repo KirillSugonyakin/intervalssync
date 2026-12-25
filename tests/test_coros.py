@@ -94,3 +94,36 @@ def test_stale_destination_listing_cannot_establish_absence():
     client = CorosClient(http, region="eu", token="fake", account_id="123")
     with pytest.raises(CorosError, match="coros_listing_incomplete"):
         client.list_activities(date(2026, 12, 8), date(2026, 12, 9))
+
+
+@pytest.mark.parametrize(("variant", "expected"), [
+    ("unique", True), ("duplicate", False), ("old", False),
+    ("wrong_digest", False), ("wrong_source", False), ("batch", False),
+])
+def test_recover_import_job_requires_unique_recent_single_fit(variant, expected):
+    from datetime import datetime, timezone
+    from hashlib import md5
+    from intervalssync.coros import CorosClient, ImportObservation, ImportStatus
+
+    job = {
+        "id": "job1", "md5": md5(b"original", usedforsecurity=False).hexdigest(),
+        "source": 1, "size": 1, "createTime": "2026-12-09 15:13:05", "status": 2, "errorSize": 1,
+    }
+    jobs = [job]
+    if variant == "duplicate":
+        jobs.append(job | {"id": "job2"})
+    elif variant == "old":
+        job["createTime"] = "2026-12-08 15:13:05"
+    elif variant == "wrong_digest":
+        job["md5"] = "0" * 32
+    elif variant == "wrong_source":
+        job["source"] = 0
+    elif variant == "batch":
+        job["size"] = 2
+    http = Mock()
+    http.request.side_effect = [reply({"userId": "123"}), reply(jobs)]
+    client = CorosClient(http, region="eu", token="fake", account_id="123")
+    client.check_session()
+
+    found = client.find_import(b"original", not_before=datetime(2026, 12, 9, tzinfo=timezone.utc))
+    assert found == (("job1", ImportObservation(ImportStatus.FAILED)) if expected else None)

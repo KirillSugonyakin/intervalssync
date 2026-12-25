@@ -31,6 +31,7 @@ def source():
     intervals.original_fit.return_value = b"fit"
     destination = Mock(region="eu", account_id="1")
     destination.list_activities.return_value = []
+    destination.find_import.return_value = None
     def submit(*_, before_register, **__):
         before_register()
         return "job-1"
@@ -583,3 +584,45 @@ def test_uncertain_match_counts_distinct_cycles_and_clears_after_relink(database
         assert ledger.get("i1")["label_id"] == "changed"
         assert run()["skipped"] == 1
     dest.submit_fit.assert_not_called()
+
+
+@pytest.mark.parametrize(("job_status", "same_fit", "dry_run", "expected_state"), [
+    (ImportStatus.FAILED, True, False, "held"),
+    (ImportStatus.PENDING, True, False, "accepted"),
+    (ImportStatus.COMPLETE, True, False, "verified"),
+    (ImportStatus.FAILED, True, True, "submitting"),
+    (ImportStatus.FAILED, False, False, "submitting"),
+    (None, True, False, "submitting"),
+])
+def test_recover_missing_job_from_the_previously_staged_fit(database, job_status, same_fit, dry_run, expected_state):
+    from intervalssync.coros_export import export_coros_activities
+    from intervalssync.coros_export_state import DeliveryLedger, TERMINAL_IMPORT_HOLD
+
+    intervals, dest = source()
+    intervals.original_fit.return_value = b"fit" if same_fit else b"changed"
+    label = "label-1" if job_status is ImportStatus.COMPLETE else None
+    dest.find_import.return_value = ("recovered", ImportObservation(job_status, label)) if job_status else None
+    if label:
+        dest.list_activities.return_value = [CorosActivity(label, START, 1200, local_day=DAY)]
+        dest.fit_identity.return_value = None
+    with DeliveryLedger(database, "eu:1") as ledger:
+        ledger.ensure("i1", 10)
+        token = ledger.claim("i1", 10, day=DAY.isoformat(), start=START,
+                             digest=FitIdentity.from_fit(b"fit").sha256, duration=1200, provider_id=None)
+        assert ledger.begin_registration("i1", token, 11)
+        result = export_coros_activities(intervals, dest, ledger, oldest=DAY, newest=DAY, dry_run=dry_run)
+        saved = ledger.get("i1")
+        assert saved["state"] == expected_state
+        assert saved["job_id"] == (None if expected_state == "submitting" else "recovered")
+        assert saved["label_id"] == label
+        if same_fit and job_status is ImportStatus.FAILED:
+            assert result["failed"] == 1
+            assert result["code"] == "coros_import_failed"
+        if expected_state == "held":
+            assert saved["reason"] == "coros_import_failed"
+            assert saved["next_attempt_at"] == TERMINAL_IMPORT_HOLD
+    dest.submit_fit.assert_not_called()
+    if same_fit:
+        dest.find_import.assert_called_once()
+    else:
+        dest.find_import.assert_not_called()

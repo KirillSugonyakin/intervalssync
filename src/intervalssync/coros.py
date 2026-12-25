@@ -393,14 +393,37 @@ class CorosClient:
         matches = [job for job in jobs if str(job.get("id") or job.get("idString")) == job_id]
         if len(matches) != 1:
             return ImportObservation(ImportStatus.UNKNOWN)
+        return self._import_observation(matches[0])
+
+    def find_import(self, fit: bytes, *, not_before: datetime) -> tuple[str, ImportObservation] | None:
+        """Recover a missing ID using the same checksum sent at registration."""
+        digest = hashlib.md5(fit, usedforsecurity=False).hexdigest()
+        matches = [job for job in self._import_jobs() if job.get("md5") == digest]
+        if len(matches) != 1:
+            return None
+        job = matches[0]
+        if job.get("source") != 1 or job.get("size") != 1:
+            return None
         try:
-            status = int(matches[0]["status"])
-            if int(matches[0].get("errorSize", 0) or 0) > 0 or status < 0:
+            job_id = _identifier(job.get("id") or job.get("idString"))
+            # Training Hub reports import creation times without a UTC offset.
+            created = datetime.strptime(job["createTime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if created < not_before:
+            return None
+        return job_id, self._import_observation(job)
+
+    @staticmethod
+    def _import_observation(job: dict) -> ImportObservation:
+        try:
+            status = int(job["status"])
+            if int(job.get("errorSize", 0) or 0) > 0 or status < 0:
                 return ImportObservation(ImportStatus.FAILED)
         except (KeyError, TypeError, ValueError):
             return ImportObservation(ImportStatus.UNKNOWN)
         if status == 2:
-            label = matches[0].get("labelId")
+            label = job.get("labelId")
             try:
                 label = _identifier(label) if label else None
             except ValueError:
