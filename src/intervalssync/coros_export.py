@@ -4,7 +4,8 @@ import random
 import re
 import time
 from uuid import uuid4
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from functools import cache
 from hashlib import sha256
 
 import requests
@@ -128,23 +129,6 @@ def export_coros_activities(
         if not dry_run and (not uncertain or target_activity_id is None):
             ledger.observe_match(activity_id, cycle, uncertain=uncertain)
 
-    def saved_identity(candidate):
-        observed = coros.fit_identity(candidate)
-        if observed is None:
-            return False
-        if observed.matches(saved["fit_sha256"], saved["trace_sha256"]):
-            return True
-        # Bind the freshly fetched source to the bytes previously registered.
-        original = FitIdentity.from_fit(intervals.original_fit(activity_id))
-        if original.sha256 != saved["fit_sha256"]:
-            source_item = activities.get(activity_id) or intervals.get(activity_id)
-            if not _is_concept2_virtual_row(source_item):
-                return False
-            original = FitIdentity.from_fit(intervals.generated_fit(activity_id))
-            if original.sha256 != saved["fit_sha256"]:
-                return False
-        return observed.same_recording(original)
-
     queued = {item["activity_id"]: item for item in ledger.due(now)}
     discovered = sorted(activities, key=lambda key: str(activities[key].get("start_date", "")))
     candidates = dict.fromkeys((*queued, *discovered))
@@ -159,6 +143,29 @@ def export_coros_activities(
         saved = ledger.get(activity_id)
         state = saved["state"] if saved else "pending"
         owned_token = None
+
+        @cache
+        def staged_fit():
+            # Source files may change after registration. Use only bytes bound to the ledger.
+            fit = intervals.original_fit(activity_id)
+            if sha256(fit).hexdigest() == saved["fit_sha256"]:
+                return fit
+            source_item = activities.get(activity_id) or intervals.get(activity_id)
+            if _is_concept2_virtual_row(source_item):
+                fit = intervals.generated_fit(activity_id)
+                if sha256(fit).hexdigest() == saved["fit_sha256"]:
+                    return fit
+            return None
+
+        def saved_identity(candidate):
+            observed = coros.fit_identity(candidate)
+            if observed is None:
+                return False
+            if observed.matches(saved["fit_sha256"], saved["trace_sha256"]):
+                return True
+            fit = staged_fit()
+            return fit is not None and observed.same_recording(FitIdentity.from_fit(fit))
+
         reconsider_rejection = (
             state == "held" and saved["reason"] == "coros_import_failed"
             and bool(saved["job_id"] and saved["fit_sha256"])
@@ -194,29 +201,41 @@ def export_coros_activities(
                 close = _nearby(live(day), saved["start_time"])
                 job = saved["job_id"]
                 observation = coros.import_status(job) if job else ImportObservation(ImportStatus.UNKNOWN)
-                proven = len(close) == 1 and (
-                    (observation.status is ImportStatus.COMPLETE and observation.label == close[0].label)
-                    or saved_identity(close[0])
+                candidate = close[0] if len(close) == 1 else None
+                proven = candidate is not None and (
+                    (observation.status is ImportStatus.COMPLETE and observation.label == candidate.label)
+                    or saved_identity(candidate)
                 )
+                if not proven and job is None and saved["fit_sha256"]:
+                    fit = staged_fit()
+                    if fit is not None:
+                        recovered = coros.find_import(
+                            fit, not_before=datetime.fromtimestamp(saved["first_seen_at"], timezone.utc),
+                        )
+                        if recovered is not None:
+                            job, observation = recovered
+                            proven = (candidate is not None and observation.status is ImportStatus.COMPLETE
+                                      and observation.label == candidate.label)
                 if proven:
-                    if close[0].local_day != day:
+                    if candidate.local_day != day:
                         raise CorosError("coros_calendar_day_mismatch")
-                    if dry_run or record("verified", label=close[0].label):
+                    if dry_run or record("verified", label=candidate.label, job=job):
                         observe(False)
                         summary["verified"] += 1
                     continue
                 if close:
                     observe(True)
-                    record(state, now, reason="possible_destination_duplicate")
+                    record("accepted" if job else state, now, reason="possible_destination_duplicate", job=job)
                     summary["conflicted"] += 1
                     continue
                 if observation.status is ImportStatus.FAILED:
-                    if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed"):
+                    if dry_run or record("held", TERMINAL_IMPORT_HOLD, reason="coros_import_failed", job=job):
                         summary["failed"] += 1
+                        failure_code = "coros_import_failed"
                     else:
                         summary["pending"] += 1
                 else:
-                    record(state, now + _delay(saved), reason="coros_outcome_pending")
+                    record("accepted" if job else state, now + _delay(saved), reason="coros_outcome_pending", job=job)
                     summary["pending"] += 1
                 continue
 
