@@ -1069,3 +1069,68 @@ def test_ambiguous_fallback_identity_conflicts_without_write(monkeypatch):
     assert result.conflicted == 1
     assert result.failed == 0
     assert calls == []
+
+
+@pytest.fixture
+def gui_config(tmp_path, monkeypatch):
+    from intervalssync.gui import config
+
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
+    config.CONFIG_PATH.write_text('{"uploaded_workouts":{"42":100}}', encoding="utf-8")
+    return config
+
+
+def test_gui_persists_workout_refresh_across_restarts(gui_config, monkeypatch):
+    from intervalssync.gui.sync_view import upload_igpsport_workouts
+
+    def sync():
+        return upload_igpsport_workouts(gui_config.load(), "password", "key", lambda _: None)
+
+    calendar = [_calendar_workout()]
+    live_ids = {100}
+    calls = _patch_workout_io(monkeypatch, calendar, live_ids)
+    assert sync().updated == 1
+    assert sync().skipped == 1
+    assert len(calls) == 1
+    calendar[0] = _calendar_workout(name="Edited")
+    assert sync().updated == 1
+    assert calls[-1]["data"]["id"] == "100"
+    live_ids.clear()
+    calls = _patch_workout_io(monkeypatch, calendar, live_ids, returned_id=200)
+    assert sync().recreated == 1
+    assert gui_config.load().uploaded_workouts == {"42": 200}
+    live_ids.add(200)
+    assert sync().skipped == 1
+    assert len(calls) == 1
+
+
+def test_gui_checkpoints_before_verification(gui_config, monkeypatch):
+    from intervalssync.gui.sync_view import upload_igpsport_workouts
+
+    current = _calendar_workout()
+    _patch_workout_io(monkeypatch, [current], set(), returned_id=200)
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(workout, "verify_custom_workout", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        upload_igpsport_workouts(gui_config.load(), "password", "key", lambda _: None)
+    saved = gui_config.load()
+    assert saved.uploaded_workouts == {"42": 200}
+    assert saved.workout_records[workout.source_identity_key(current)]["verification_status"] == "pending"
+
+
+def test_gui_failed_atomic_save_preserves_previous_file(gui_config, monkeypatch):
+    config = gui_config.load()
+    config.uploaded_workouts.clear()
+
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(type(gui_config.CONFIG_PATH), "replace", fail)
+    with pytest.raises(OSError):
+        gui_config.save(config)
+    assert gui_config.load().uploaded_workouts == {"42": 100}
+    assert list(gui_config.CONFIG_DIR.iterdir()) == [gui_config.CONFIG_PATH]

@@ -56,6 +56,10 @@
 - Syncs recent rides from **iGPSPORT** or **Bryton Active** to **intervals.icu** (original `.fit` files)
 - **Optional Dropbox upload** — mirror activities to a Dropbox folder from the GUI (iGPSPORT or Bryton sync)
 - **Upload and refresh workouts** — create planned cycling workouts from intervals.icu on iGPSPORT or Bryton Active; iGPSPORT uploads keep a durable identity, update changed plans in place, and recreate a manually deleted workout while it is still in the configured calendar window
+  The GUI saves accepted iGPSPORT IDs before verification and reuses the saved
+  fingerprint after restart. An existing installation upgrades its legacy
+  mappings during the next workout sync. The first run may update an older
+  mapped workout once to establish its fingerprint.
 - For iGPSPORT, timed power ramps are approximated with up to 12 fixed-power steps per ramp. The export preserves ramp duration and uses each segment's midpoint as its target.
 - **Skips activities already uploaded** so re-running is safe — with an optional *force re-sync*
 - Lets you choose how many recent activities to process
