@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import flet as ft
@@ -23,9 +24,44 @@ from ..igpsport.core import (
     sync as igpsport_sync,
 )
 from ..dropbox_client import get_dropbox_app_key
-from ..igpsport.workout import WorkoutUploadConfig, apply_uploaded_workout_map, upload_workouts
+from ..igpsport.workout import (
+    WorkoutUploadConfig,
+    WorkoutUploadResult,
+    apply_workout_state,
+    upload_workouts,
+)
 from . import support_gamification
 from . import theme
+
+
+def upload_igpsport_workouts(
+    config: config_module.AppConfig,
+    igp_password: str,
+    api_key: str,
+    progress: Callable[[str], None],
+) -> WorkoutUploadResult:
+    def checkpoint(result: WorkoutUploadResult) -> None:
+        apply_workout_state(config.uploaded_workouts, config.workout_records, result)
+        try:
+            config_module.save(config)
+        except OSError as exc:
+            raise SyncError("Could not save iGPSPORT workout state") from exc
+
+    request = WorkoutUploadConfig(
+        igp_user=config.igp_user,
+        igp_password=igp_password,
+        igp_region=config.igp_region,
+        intervals_api_key=api_key,
+        workout_days_ahead=config.workout_days_ahead,
+        uploaded_workouts=dict(config.uploaded_workouts),
+        workout_records={key: dict(record) for key, record in config.workout_records.items()},
+        force_resync=config.force_resync,
+        checkpoint=checkpoint,
+    )
+    result = upload_workouts(request, progress=progress)
+    if result.workout_records != config.workout_records or result.uploaded_map or result.pruned_keys:
+        checkpoint(result)
+    return result
 
 
 def build_sync_view(
@@ -294,22 +330,9 @@ def build_sync_view(
             page.update()
 
     def run_upload_igp_workouts(igp_password: str, api_key: str) -> None:
-        upload_config = WorkoutUploadConfig(
-            igp_user=config.igp_user,
-            igp_password=igp_password,
-            igp_region=config.igp_region,
-            intervals_api_key=api_key,
-            workout_days_ahead=config.workout_days_ahead,
-            uploaded_workouts=dict(config.uploaded_workouts),
-            force_resync=config.force_resync,
-        )
-
         uploaded_count = 0
         try:
-            result = upload_workouts(upload_config, progress=append_log)
-            if result.uploaded_map or result.pruned_keys:
-                apply_uploaded_workout_map(config.uploaded_workouts, result)
-                config_module.save(config)
+            result = upload_igpsport_workouts(config, igp_password, api_key, append_log)
             uploaded_count = result.uploaded
             append_log(
                 f"\nDone — uploaded {result.uploaded}, "

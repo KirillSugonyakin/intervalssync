@@ -256,6 +256,8 @@ Non-secret defaults in `intervalssync-cli` `config.json` (`platformdirs`). Secre
 
 ### Workout upload
 
+The GUI and CLI each persist their own workout records. Both checkpoint accepted iGPSPORT IDs before read-back and save verified fingerprints after reconciliation. Keep the two configuration files separate.
+
 Same as GUI **Upload to iGPSPORT** / **Upload to Bryton** — intervals.icu calendar → custom workouts on the chosen device platform.
 
 For iGPSPORT, the CLI persists a hashed logical identity and normalized export
