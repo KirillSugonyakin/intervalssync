@@ -6,7 +6,7 @@ version = "0.0.0"
 description = "Sync cycling activities from iGPSPORT or Bryton Active to intervals.icu"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "third_party/pelocore/LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "dropbox>=12.0.2",
@@ -23,6 +23,9 @@ dependencies = [
     "websocket-client>=1.8.0",
 ]
 
+[project.optional-dependencies]
+coros-password = ["bcrypt>=4.3,<6"]
+
 [project.urls]
 Homepage = "https://github.com/jorge-huxley/intervalssync"
 Repository = "https://github.com/jorge-huxley/intervalssync"
@@ -35,11 +38,14 @@ intervalssync = "intervalssync.cli:main"
 intervalssync-gui = "intervalssync.gui.app:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "bcrypt>=4.3,<6"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = [
+    "real_verification: exercise the iGPSPORT read-back verifier instead of its upload-test stub",
+]
 
 [build-system]
 requires = ["hatchling"]

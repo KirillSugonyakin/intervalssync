@@ -256,6 +256,8 @@ Non-secret defaults in `intervalssync-cli` `config.json` (`platformdirs`). Secre
 
 ### Workout upload
 
+The GUI and CLI each persist their own workout records. Both checkpoint accepted iGPSPORT IDs before read-back and save verified fingerprints after reconciliation. Keep the two configuration files separate.
+
 Same as GUI **Upload to iGPSPORT** / **Upload to Bryton** — intervals.icu calendar → custom workouts on the chosen device platform.
 
 For iGPSPORT, the CLI persists a hashed logical identity and normalized export
@@ -282,3 +284,24 @@ the command preserves mappings and performs no ambiguous write.
 ### Zone sync
 
 Reads FTP, LTHR, max HR, power/HR zones, and weight from intervals.icu and writes them to the iGPSPORT profile (CLI only for now).
+
+### COROS import recovery
+
+The relay build can recover a missing COROS import job ID on a later
+`export-coros-activities` cycle. It verifies the current FIT against the
+delivery ledger, then looks for a unique single-file job in the account's
+import history using COROS's upload checksum. It checks the destination
+activity listing before recording the outcome. A confirmed rejection
+reports `coros_import_failed`. Missing or ambiguous job evidence keeps
+the activity pending without starting another import.
+
+Within the active export window, a `Ride` with a confirmed COROS rejection
+can receive one compatibility registration. The original FIT must match the
+rejected upload and still pass recorder provenance checks. The compatibility
+file removes FIT developer extensions and must retain identical standard
+messages, including sport, timing, laps, and samples. A fresh complete COROS
+listing must show no nearby activity before registration. The relay database
+stores the original checksum and rejected job alongside the new attempt.
+An uncertain registration is reconciled before another write, and a rejected
+compatibility file is held for review. The relay database needs the additive
+compatibility migration before running this build.
