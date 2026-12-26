@@ -25,3 +25,12 @@ iGPSPORT integration.
 - The immutable upstream revision deployed by the relay is recorded in the
   downstream relay Dockerfile. Update that pin and its documentation deliberately
   when changing the integration contract.
+
+## Persistence and integrations
+
+Read [headless commands](docs/AGENT.md) and the [architecture notes](CLAUDE.md#architecture).
+For iGPSPORT workouts, the CLI and GUI each save authoritative records and
+rebuild the legacy mapping. Test accepted-ID checkpoints, read-back failure
+and restart behavior when changing either path. For COROS, preserve the
+account-bound session and import ledger. Use offline fixtures for recovery
+tests. The relay supplies the SQLite schema and selects its own runtime pin.
