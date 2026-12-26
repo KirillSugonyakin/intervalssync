@@ -11,7 +11,7 @@ set up the project, make a change, and open a pull request.
 ## Setup
 
 ```bash
-git clone https://github.com/jorge-huxley/intervalssync.git
+git clone https://github.com/KirillSugonyakin/intervalssync.git
 cd intervalssync
 uv sync          # installs runtime + dev dependencies into .venv
 ```
@@ -49,7 +49,7 @@ Keep source logic testable and UI-free; CLI/GUI stay thin orchestration.
 ## Working on the Dropbox upload (optional)
 
 Dropbox is an optional, off-by-default upload target in the **GUI** (iGPSPORT
-and Bryton sync). The headless CLI uploads to intervals.icu only. You only need
+and Bryton sync). Dropbox support is confined to the GUI. You only need
 to set this up if you're working on that feature — without a key the Dropbox
 switch in Settings stays disabled and the rest of the app works normally.
 
@@ -96,7 +96,17 @@ share the production app's rate limit.
 - The Flet API changes between versions — verify control arguments against the
   installed version (currently 0.86.x) rather than older tutorials.
 
+## Fork and upstream contributions
+
+Target this fork’s `master` for relay integration changes. For an original-project
+PR, start from that project’s current default branch and isolate the shared
+change. The relay opts into a fork revision through its own reviewed pin.
+
 ## Cutting a release
+
+The following procedure describes the original project’s packaging workflow.
+The trusted publisher below belongs to that project. A merge to this fork
+updates the source checkout. It does not publish an upstream package.
 
 Releases are built automatically by GitHub Actions (`.github/workflows/release.yml`)
 whenever you push a version tag. To publish a new version:

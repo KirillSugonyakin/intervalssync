@@ -51,7 +51,16 @@
   </p>
 </details>
 
+## Running this fork
+
+Use the [source checkout](#run-from-source) for this fork’s commands and GUI.
+The release badges and platform downloads below point to the original project.
+The [relay Dockerfile](https://github.com/KirillSugonyakin/igpsport-intervals-relay/blob/main/Dockerfile)
+selects an immutable commit independently of this fork’s default branch.
+
 ## Features
+
+- **COROS Training Hub** — the headless CLI can authorize a session, export eligible completed Intervals.icu activities and reconcile pending imports. See [COROS setup](docs/AGENT.md#coros-setup).
 
 - Syncs recent rides from **iGPSPORT** or **Bryton Active** to **intervals.icu** (original `.fit` files)
 - **Optional Dropbox upload** — mirror activities to a Dropbox folder from the GUI (iGPSPORT or Bryton sync)
@@ -65,7 +74,7 @@
 - Lets you choose how many recent activities to process
 - **Workout upload window** in Settings — how many calendar days to upload (default: today only)
 - Add **`[skip-igp]`** to an Intervals workout name or description to suppress its iGPSPORT create, update, and recreation while the marker remains. Removing it resumes sync. The old text `[ignore-igp]` has no special behavior.
-- **Sets the intervals.icu sport type** after upload (e.g. Mountain Bike Ride / Gravel Ride) — iGPSPORT exports everything as a generic "Ride"
+- **Optional activity type override** for newly uploaded rides. Leave it empty to preserve FIT import behavior.
 - Optionally deletes the local `.fit` files after a successful upload
 - Stores your credentials in the **OS secure vault** (Windows Credential Manager / macOS Keychain / Android Keystore), never in a file
 - Lets you know when a newer version is available
@@ -113,25 +122,13 @@ isn't on the Play Store, so the "unknown source" prompt is expected.
 
 Headless `intervalssync` CLI — sync from iGPSPORT or Bryton, upload workouts to iGPSPORT or Bryton, and sync cycling rider settings from intervals.icu to iGPSPORT, with JSON on stdout. See [Agent / headless sync](docs/AGENT.md).
 
-With [uv](https://docs.astral.sh/uv/) installed, run the latest stable release
-directly from PyPI—no clone or manual upgrade required:
+From the fork checkout, use Python 3.13 and the locked dependencies.
+The first command checks credential configuration locally. The second previews
+rider changes without writing to iGPSPORT.
 
 ```bash
-uvx --python 3.13 intervalssync@latest --version
-uvx --python 3.13 intervalssync@latest sync --json
-```
-
-The verified `sync-rider-settings` command is currently available in the
-reviewed fork integration revision shown below; it is not part of the latest
-upstream PyPI release (`v0.9.3`). Until an upstream release includes it, invoke
-that immutable revision explicitly. See the public relay
-[Dockerfile](https://github.com/KirillSugonyakin/igpsport-intervals-relay/blob/main/Dockerfile)
-for its exact current pin:
-
-```bash
-uvx --python 3.13 \
-  --from "git+https://github.com/KirillSugonyakin/intervalssync.git@23f96ccbd051257bb0d377700ac150019ac4cad4" \
-  intervalssync sync-rider-settings --env-file .env --sport Ride --dry-run --json
+uv run intervalssync check --env-file .env
+uv run intervalssync sync-rider-settings --env-file .env --sport Ride --dry-run --json
 ```
 
 ## Run from source
@@ -139,7 +136,9 @@ uvx --python 3.13 \
 Requires [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync
+git clone https://github.com/KirillSugonyakin/intervalssync.git
+cd intervalssync
+uv sync --frozen
 cp .env.example .env    # optional: credentials for CLI; IGPSYNC_DROPBOX_APP_KEY for Dropbox
 uv run --env-file .env intervalssync-gui
 ```

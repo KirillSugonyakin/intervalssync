@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**Intervals Sync** — a cross-platform app that syncs cycling activities to **intervals.icu** from **iGPSPORT** or **Bryton Active**, and can upload planned workouts from intervals.icu back to iGPSPORT. It ships as a **Flet** GUI (`intervalssync-gui`) plus a headless **CLI** (`intervalssync`). Dependency management uses [uv](https://docs.astral.dev/uv/) (Python 3.13).
+**Intervals Sync** — a cross-platform app that syncs cycling activities to **intervals.icu** from **iGPSPORT** or **Bryton Active**, and can upload planned workouts from intervals.icu back to iGPSPORT and Bryton. The CLI also exports eligible completed activities to COROS Training Hub. It ships as a **Flet** GUI (`intervalssync-gui`) plus a headless **CLI** (`intervalssync`). Dependency management uses [uv](https://docs.astral.dev/uv/) (Python 3.13).
 
 ## Commands
 
@@ -49,8 +49,11 @@ src/intervalssync/
 - **`bryton/core.py`** — `sync(SyncConfig, progress)`. `external_id`: `bryton_{activity_id}`.
 - **`gui/secrets.py`** — async OS vault via `flet-secure-storage`.
 - **`gui/config.py`** — GUI JSON settings: `enable_igpsport` / `enable_bryton`, per-source usernames, shared sync options.
-- **`gui/sync_view.py`** — dispatches to `igpsport.core.sync` or `bryton.core.sync` per enabled source; workout upload is iGPSPORT-only.
+- **`gui/sync_view.py`** — dispatches to `igpsport.core.sync` or `bryton.core.sync` per enabled source; both providers accept planned workouts. iGPSPORT checkpoints pending IDs and persists verified fingerprints in the GUI configuration.
 - **`cli/env.py`** — `.env` credential loading for the headless CLI.
+
+- **`cli/coros_commands.py`** — session authorization and export entry points. See [COROS setup](docs/AGENT.md#coros-setup) for the existing relay schema and secret handling.
+- **`coros_export.py`** — eligibility, matching and delivery. Keep account-scoped ledger records and check uncertain registrations before another upload.
 
 ## iGPSPORT API notes
 

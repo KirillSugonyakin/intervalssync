@@ -9,58 +9,36 @@ Also uploads planned workouts from intervals.icu to **iGPSPORT** or **Bryton Act
 
 - [uv](https://docs.astral.sh/uv/) installed
 
-No repository clone or virtual environment is needed. `uvx` downloads the
-latest stable `intervalssync` release from PyPI into an isolated environment.
-The explicit `@latest` refreshes uv's cached package metadata on every run.
+Run these commands from a [fork checkout](../README.md#run-from-source)
+using Python 3.13. Use the reviewed Git revision when reproducing a relay
+deployment. The Dockerfile records the revision installed in the image.
 
-## User setup (human — not the agent)
+## Credential setup
 
-Agents cannot write secrets. The **user** must add credentials to a **`.env` file
-only** — never use `hermes config set` for email or password (those end up in
-`config.yaml` in plaintext).
+Use an owner-only file populated through a private editor. The default CLI
+path is `~/.hermes/.env` or `$HERMES_HOME/.env` for a named profile. An explicit
+`--env-file` selects another path. Keep values out of shell history and Git.
 
-### iGPSPORT sync
-
-```bash
-echo 'INTERVALSSYNC_IGPSPORT_USER=you@example.com' >> ~/.hermes/.env
-echo 'INTERVALSSYNC_IGPSPORT_PASSWORD=your-password' >> ~/.hermes/.env
-echo 'INTERVALSSYNC_INTERVALS_API_KEY=your-intervals-api-key' >> ~/.hermes/.env
-chmod 600 ~/.hermes/.env
-```
-
-For **China-region** accounts ([app.igpsport.cn](https://app.igpsport.cn/login)), use your phone number as the username and add:
-
-```bash
-echo 'INTERVALSSYNC_IGPSPORT_REGION=china' >> ~/.hermes/.env
-```
-
-### Bryton sync
-
-```bash
-echo 'INTERVALSSYNC_BRYTON_EMAIL=you@example.com' >> ~/.hermes/.env
-echo 'INTERVALSSYNC_BRYTON_PASSWORD=your-password' >> ~/.hermes/.env
-echo 'INTERVALSSYNC_INTERVALS_API_KEY=your-intervals-api-key' >> ~/.hermes/.env
-chmod 600 ~/.hermes/.env
-```
-
-For a named Hermes profile, use `$HERMES_HOME/.env` (that profile's directory).
-
-**intervals.icu API key:** intervals.icu → Settings → Developer.
+- iGPSPORT requires `INTERVALSSYNC_IGPSPORT_USER` and `INTERVALSSYNC_IGPSPORT_PASSWORD`.
+  For China accounts, use the phone number and set `INTERVALSSYNC_IGPSPORT_REGION=china`.
+- Bryton uses `INTERVALSSYNC_BRYTON_EMAIL` and `INTERVALSSYNC_BRYTON_PASSWORD`.
+- Both use `INTERVALSSYNC_INTERVALS_API_KEY` from Intervals.icu Settings → Developer.
 
 Verify:
 
 ```bash
-uvx --python 3.13 intervalssync@latest check                   # iGPSPORT keys
-uvx --python 3.13 intervalssync@latest check --source bryton   # Bryton keys
+uv run intervalssync check                   # iGPSPORT keys
+uv run intervalssync check --source bryton   # Bryton keys
 ```
 
 Optional: `--env-file /path/to/.env` on the **intervalssync** command (e.g.
-`uvx --python 3.13 intervalssync@latest sync-zones --env-file .env`).
+`uv run intervalssync sync-zones --env-file .env`).
 
-Check which release the agent will run:
+Check the source revision and CLI version. Development builds may report a placeholder version.
 
 ```bash
-uvx --python 3.13 intervalssync@latest --version
+git rev-parse HEAD
+uv run intervalssync --version
 ```
 
 ## Agent invocation
@@ -68,14 +46,14 @@ uvx --python 3.13 intervalssync@latest --version
 ### Activity sync
 
 ```bash
-uvx --python 3.13 intervalssync@latest sync --json                   # iGPSPORT
-uvx --python 3.13 intervalssync@latest sync --source bryton --json   # Bryton Active
+uv run intervalssync sync --json                   # iGPSPORT
+uv run intervalssync sync --source bryton --json   # Bryton Active
 ```
 
 - **Progress** on **stderr**; **result** JSON on **stdout**.
 - **Exit code:** `0` success · `1` sync error · `2` missing credentials
 
-iGPSPORT success example:
+Synthetic excerpt of an iGPSPORT result. The activity list and ID map are private. Log aggregate counters only.
 
 ```json
 {
@@ -83,6 +61,8 @@ iGPSPORT success example:
   "source": "igpsport",
   "listed": 5,
   "uploaded": 2,
+  "linked": 0,
+  "activity_map": {"123": "i456"},
   "skipped": 3,
   "failed": 0,
   "downloaded": 2,
@@ -95,8 +75,8 @@ Bryton success uses `"source": "bryton"` and `activity_id` instead of `ride_id`.
 ### Workout upload (intervals.icu → iGPSPORT or Bryton)
 
 ```bash
-uvx --python 3.13 intervalssync@latest upload-workouts --json                   # iGPSPORT
-uvx --python 3.13 intervalssync@latest upload-workouts --source bryton --json   # Bryton Active
+uv run intervalssync upload-workouts --json                   # iGPSPORT
+uv run intervalssync upload-workouts --source bryton --json   # Bryton Active
 ```
 
 Requires credentials for the chosen target. Same exit-code rules.
@@ -104,7 +84,7 @@ Requires credentials for the chosen target. Same exit-code rules.
 ### Zone sync (intervals.icu → iGPSPORT profile)
 
 ```bash
-uvx --python 3.13 intervalssync@latest sync-zones --env-file .env --json
+uv run intervalssync sync-zones --env-file .env --json
 ```
 
 - **iGPSPORT-only** (no `--source` flag)
@@ -146,30 +126,20 @@ Success example:
 ### Verified rider settings (intervals.icu → iGPSPORT)
 
 Use this command when intervals.icu must own the cycling profile values and
-iGPSPORT is only the destination. This command is not in the current upstream
-PyPI release (`v0.9.3`). The examples intentionally execute the immutable fork
-integration revision reviewed for the relay. The public relay
-[Dockerfile](https://github.com/KirillSugonyakin/igpsport-intervals-relay/blob/main/Dockerfile)
-is authoritative for its exact current pin:
+iGPSPORT receives the selected values. These examples use the fork checkout.
 
 ```bash
 # All supported fields, status-only output, no writes
-uvx --python 3.13 \
-  --from "git+https://github.com/KirillSugonyakin/intervalssync.git@23f96ccbd051257bb0d377700ac150019ac4cad4" \
-  intervalssync sync-rider-settings \
+uv run intervalssync sync-rider-settings \
   --env-file .env --sport Ride --dry-run --json
 
 # Selected zone groups; show values only for this explicit dry-run
-uvx --python 3.13 \
-  --from "git+https://github.com/KirillSugonyakin/intervalssync.git@23f96ccbd051257bb0d377700ac150019ac4cad4" \
-  intervalssync sync-rider-settings \
+uv run intervalssync sync-rider-settings \
   --env-file .env --sport Ride \
   --fields hr_zones,power_zones --dry-run --show-values --json
 
 # Apply all supported fields and verify iGPSPORT read-back
-uvx --python 3.13 \
-  --from "git+https://github.com/KirillSugonyakin/intervalssync.git@23f96ccbd051257bb0d377700ac150019ac4cad4" \
-  intervalssync sync-rider-settings \
+uv run intervalssync sync-rider-settings \
   --env-file .env --sport Ride --json
 ```
 
@@ -234,10 +204,8 @@ means invalid CLI configuration or credentials.
 | `intervalssync sync-zones` | Push thresholds + zones from intervals.icu → iGPSPORT profile |
 | `intervalssync sync-rider-settings` | Selective, verified cycling profile sync from intervals.icu → iGPSPORT |
 | `intervalssync check` | Validate `.env` keys (no network) |
-
-`@latest` means the newest stable release published to PyPI, not the newest
-commit on `master`. Maintainers must cut a new stable tag before agents receive
-a merged fix.
+| `intervalssync authorize-coros` | Verify and save a Training Hub session |
+| `intervalssync export-coros-activities` | Check and deliver completed FIT activities to Training Hub |
 
 ## CLI config
 
@@ -283,7 +251,34 @@ the command preserves mappings and performs no ambiguous write.
 
 ### Zone sync
 
-Reads FTP, LTHR, max HR, power/HR zones, and weight from intervals.icu and writes them to the iGPSPORT profile (CLI only for now).
+Reads FTP, LTHR, max HR, power/HR zones, and weight from intervals.icu and writes them to the iGPSPORT profile via the CLI. The GUI also exposes profile sync in Settings.
+
+### COROS setup
+
+These commands run in the CLI. Use the relay's initialized SQLite database,
+which contains the activity export ledger and backoff table. Choose the account
+region (`eu` or `en`) and an owner-only session path. Complete MFA in Training
+Hub and enter the token only at the hidden prompt. Set `SESSION`, `DB`, `DAY`
+(YYYY-MM-DD) and `ACTIVITY_ID` for the intended account before this preview.
+
+```bash
+uv run intervalssync authorize-coros --region eu --session-file "$SESSION"
+uv run intervalssync export-coros-activities --env-file .env --db-path "$DB" --session-file "$SESSION" --oldest "$DAY" --newest "$DAY" --activity-id "$ACTIVITY_ID" --dry-run --json
+```
+
+The inclusive range spans at most 31 dates. The default limit is one registration.
+A specific activity requires limit one. `--try-unverified-sport` requires an
+explicit activity ID. A dry run reads the ledger and skips session renewal.
+Keep the account binding, pending rotation file and ledger together during recovery.
+
+On non-Windows hosts, remembered sessions support `authorize-coros --refresh-cookies`
+and `COROS_AUTO_REFRESH=true`. For password fallback install
+`uv sync --extra coros-password` and run with `uv run --extra coros-password`.
+Set `COROS_AUTO_REAUTH=true` and point `COROS_LOGIN_SECRET_FILE` at a mode-0600
+JSON file with `email` and `password` fields. The default is
+`/run/secrets/coros_login`. Password recovery takes precedence over cookies.
+The [relay guide](https://github.com/KirillSugonyakin/igpsport-intervals-relay/blob/main/docs/guides/coros.md)
+covers the Compose secret and scheduling.
 
 ### COROS import recovery
 
